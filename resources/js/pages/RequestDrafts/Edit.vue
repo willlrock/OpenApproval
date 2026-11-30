@@ -673,10 +673,13 @@ function applySuggestion() {
         payload.value.project_id = s.project_id;
         payload.value.approvers = [];
     }
-    payload.value.supplier_id = '';
-    payload.value.supplier_name =
-        s.supplier_name || payload.value.supplier_name;
-    payload.value.supplier_inn = s.supplier_inn || payload.value.supplier_inn;
+    if (s.supplier_name) {
+        supplierLookup.cancel();
+        newSupplier.value = true;
+        payload.value.supplier_id = '';
+        payload.value.supplier_name = s.supplier_name;
+        payload.value.supplier_inn = s.supplier_inn ?? '';
+    }
     if (s.currency) payload.value.currency = s.currency;
     if (s.amount)
         payload.value.items = [

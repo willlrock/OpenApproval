@@ -631,3 +631,30 @@ test('table apply removes only the initial empty placeholder and respects the to
     assert.ok(e.state.errors.value.items);
     assert.deepEqual(e.state.tableSuggestion.value, imported);
 });
+
+test('PDF supplier import replaces name and INN together', () => {
+    const e = editor({
+        ...valid(),
+        supplier_id: 2,
+        supplier_name: 'Previous supplier',
+        supplier_inn: '123456789',
+    }, () => { throw Error('unexpected fetch'); });
+
+    e.state.suggestion.value = { supplier_name: null, supplier_inn: '987654321' };
+    e.state.applySuggestion();
+    assert.equal(e.state.payload.value.supplier_id, 2);
+    assert.equal(e.state.payload.value.supplier_inn, '123456789');
+
+    e.state.suggestion.value = { supplier_name: 'New supplier', supplier_inn: null };
+    e.state.applySuggestion();
+    assert.equal(e.state.payload.value.supplier_id, '');
+    assert.equal(e.state.payload.value.supplier_name, 'New supplier');
+    assert.equal(e.state.payload.value.supplier_inn, '');
+});
+
+test('drafts switch their date at midnight in Tashkent', ({ mock }) => {
+    mock.timers.enable({ apis: ['Date'], now: new Date('2026-09-15T19:00:00Z') });
+    const serverContext = { ...context, today: undefined };
+    assert.ok(validateDraft({ ...valid(), deadline_date: '2026-09-15' }, serverContext).deadline_date);
+    assert.deepEqual(validateDraft({ ...valid(), deadline_date: '2026-09-16' }, serverContext), {});
+});

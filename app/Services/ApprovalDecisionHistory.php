@@ -45,13 +45,24 @@ class ApprovalDecisionHistory
         $perPage = $actor ? 15 : 20;
         $pageName = $actor ? 'history_page' : 'page';
         $pageNumber = Paginator::resolveCurrentPage($pageName);
+
+        return $this->page($query, $actor, $pageNumber, $perPage, $pageName)->withQueryString();
+    }
+
+    public function forApprover(User $actor, int $pageNumber, int $perPage): LengthAwarePaginator
+    {
+        return $this->page($this->query($actor), $actor, $pageNumber, $perPage, 'history_page');
+    }
+
+    private function page(Builder $query, ?User $actor, int $pageNumber, int $perPage, string $pageName): LengthAwarePaginator
+    {
         // Rank and filter history once for a normal page, including its total.
         $rows = (clone $query)->select('*')->selectRaw('COUNT(*) OVER () AS history_total')
             ->orderByDesc('action_epoch')->orderByDesc('id')->forPage($pageNumber, $perPage)->get();
         $total = (int) ($rows->first()->history_total ?? ($pageNumber === 1 ? 0 : $query->getCountForPagination()));
         $page = (new LengthAwarePaginator($rows, $total, $perPage, $pageNumber, [
             'path' => Paginator::resolveCurrentPath(), 'pageName' => $pageName,
-        ]))->withQueryString();
+        ]));
         // Load full snapshots only for the requested page, never for the whole journal.
         $snapshots = DB::table('request_revisions')->whereIn('id', $rows->pluck('snapshot_id')->filter())->get()
             ->mapWithKeys(fn ($row) => [$row->id => json_decode($row->snapshot, true, flags: JSON_THROW_ON_ERROR)]);

@@ -25,12 +25,7 @@ class SupplyController extends Controller
             ->where('status', RequestStatus::REJECTED)->count();
         $cancelledCount = $this->query()->where('status', RequestStatus::CANCELLED)->count();
 
-        $recentRequests = $this->query()->with(['project', 'applicant'])
-            ->where(function ($q) {
-                $q->where('status', RequestStatus::PENDING_SUPPLY)
-                    ->orWhere('status', RequestStatus::CANCELLED)
-                    ->orWhereNotNull('supply_applicant_id');
-            })
+        $recentRequests = app(\App\Services\SupplyWorkflow::class)->queue(auth()->user())->with(['project', 'applicant'])
             ->orderByDesc('created_at')
             ->limit(10)
             ->get()
@@ -53,14 +48,7 @@ class SupplyController extends Controller
      */
     public function requests(SearchRequestsRequest $request)
     {
-        $query = $this->query()->with(['project', 'applicant', 'items']);
-
-        // Только заявки снабжения: pending_supply, cancelled ИЛИ сконвертированные (supply_applicant_id)
-        $query->where(function ($q) {
-            $q->where('status', RequestStatus::PENDING_SUPPLY)
-                ->orWhere('status', RequestStatus::CANCELLED)
-                ->orWhereNotNull('supply_applicant_id');
-        });
+        $query = app(\App\Services\SupplyWorkflow::class)->queue($request->user())->with(['project', 'applicant', 'items']);
 
         if ($request->filled('status')) {
             $query->where('status', $request->status === 'forwarded' ? RequestStatus::PENDING_APPROVAL : $request->status);

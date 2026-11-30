@@ -54,7 +54,7 @@ class TranchesExport extends \PhpOffice\PhpSpreadsheet\Cell\DefaultValueBinder i
             $tranche->approvalRequest->currency,
             $tranche->due_date ? $tranche->due_date->format('d.m.Y') : '—',
             $tranche->comment,
-            match ($tranche->status) {
+            $tranche->cashStatusLabel('ru') ?? match ($tranche->status) {
                 'paid' => 'Оплачен', 'failed' => 'Отклонён', default => 'Ожидает'
             },
             $tranche->created_at->format('d.m.Y H:i'),

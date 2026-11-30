@@ -92,6 +92,10 @@ class UserAdministration
                 throw ValidationException::withMessages(['error' => 'Регистрация уже обработана. Обновите список. Для изменения доступа используйте раздел пользователей.']);
             }
 
+            if (! $user->is_active) {
+                throw ValidationException::withMessages(['error' => 'Сначала активируйте аккаунт в разделе «Пользователи».']);
+            }
+
             [$updated, $password] = $this->updateWithMissingCredential($actor, $user->id,
                 array_replace($attributes, ['account_status' => 'approved']), $projects, $departments);
             $updated->forceFill(['registration_rejection_reason' => null])->save();

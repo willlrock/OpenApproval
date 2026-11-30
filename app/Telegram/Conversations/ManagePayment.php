@@ -70,11 +70,10 @@ class ManagePayment extends Conversation
                 'paid' => '✅', 'failed' => '❌', default => '⏳'
             };
             $date = $t->due_date ? $t->due_date->format('d.m.Y') : '—';
-            $statusLabel = match (true) {
-                isset($t->cash_handover['disputed_at']) => ' · '.__('notifications.cash_disputed_status', [], $lang),
-                $t->status === 'paid' => __('bot.pay_tranche_paid', [], $lang),
-                $t->status === 'failed' => __('bot.pay_tranche_failed', [], $lang),
-                isset($t->cash_handover['prepared_at']) => ' · '.__('notifications.cash_ready_status', [], $lang),
+            $cashStatus = $t->cashStatusLabel($lang);
+            $statusLabel = $cashStatus !== null ? ' · '.$cashStatus : match ($t->status) {
+                'paid' => __('bot.pay_tranche_paid', [], $lang),
+                'failed' => __('bot.pay_tranche_failed', [], $lang),
                 default => '',
             };
             $summary .= ($t->promised_date ? __('bot.pay_promised_label', ['date' => $t->promised_date->format('d.m.Y')], $lang)."\n" : '').($i + 1).". {$statusIcon} {$date} — ".\App\Support\TelegramFormat::amount($t->amount)." {$request->currency}{$statusLabel}\n";
@@ -276,6 +275,14 @@ class ManagePayment extends Conversation
                 ['status' => 'paid', ...($this->trancheStateToken ? ['state_token' => $this->trancheStateToken] : [])], telegramProof: $fileId, requireStateToken: true
             );
         } catch (\Illuminate\Validation\ValidationException $e) {
+            if (isset($e->errors()['state_token'])) {
+                $this->currentTrancheId = null;
+                $this->trancheStateToken = null;
+                $this->sendConversationMessage($bot, __('bot.pay_state_changed', [], $lang));
+                $this->start($bot, $request->id, $this->fromFilter);
+
+                return;
+            }
             $this->sendConversationMessage($bot, implode("\n", \Illuminate\Support\Arr::flatten($e->errors())));
 
             return;

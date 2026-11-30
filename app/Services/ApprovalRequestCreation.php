@@ -95,7 +95,8 @@ class ApprovalRequestCreation
         ])->validate();
         $supply = ($input['type'] ?? 'approval') === 'supply';
         $data = $this->validateInput($actor, $input, $supply);
-        $chain = $supply ? $this->supplyApprovers((int) $data['project_id'], $actor->id)->pluck('id')->all() : $data['approvers'];
+        $data['items'] = array_values($data['items']);
+        $chain = $supply ? $this->supplyApprovers((int) $data['project_id'], $actor->id)->pluck('id')->all() : array_values($data['approvers']);
         app(ApprovalParticipantPolicy::class)->assertChain((int) $data['project_id'], $chain, [$actor->id]);
         $totalCents = $this->calculateItems($data, $supply);
 
@@ -114,7 +115,7 @@ class ApprovalRequestCreation
                 'currency' => $supply ? null : $data['currency'], 'total_price' => $supply ? null : $totalCents / 100,
                 'transaction_type' => $supply ? null : $data['transaction_type'],
                 'supplier_id' => $supplier?->id, 'supplier_name' => $supply ? null : ($supplier->name ?? $data['supplier_name']),
-                'supplier_inn' => $supply ? null : ($supplier->inn ?? ($data['supplier_inn'] ?? null)),
+                'supplier_inn' => $supply ? null : ($supplier ? $supplier->inn : ($data['supplier_inn'] ?? null)),
                 'status' => RequestStatus::PENDING_APPROVAL, 'expected_approval_level' => 1, 'deadline_date' => $data['deadline_date'] ?? null,
             ];
             if ($editId) {

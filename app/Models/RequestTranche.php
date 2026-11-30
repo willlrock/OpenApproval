@@ -37,6 +37,15 @@ class RequestTranche extends Model
         'cash_handover' => 'array',
     ];
 
+    public function cashStatusLabel(?string $lang = null): ?string
+    {
+        return match (true) {
+            isset($this->cash_handover['disputed_at']) => __('notifications.cash_disputed_status', [], $lang),
+            $this->status === 'pending' && isset($this->cash_handover['prepared_at']) => __('notifications.cash_ready_status', [], $lang),
+            default => null,
+        };
+    }
+
     /** Compare the complete editable snapshot, including changes within one second. */
     public function stateToken(): string
     {

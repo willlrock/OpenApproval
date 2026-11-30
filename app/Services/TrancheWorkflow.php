@@ -221,6 +221,9 @@ class TrancheWorkflow
                 throw ValidationException::withMessages(['cash_recipient_id' => 'Выберите получателя из участников заявки.']);
             }
             $recipient = $recipientId === $request->applicant_id ? $request->applicant : $request->supplyApplicant;
+            if ($operation === 'cash_ready' && ! $recipient?->isApproved()) {
+                throw ValidationException::withMessages(['cash_recipient_id' => 'Получатель должен иметь действующий аккаунт для подтверждения выдачи.']);
+            }
             $handover = ['recipient_id' => $recipientId, 'recipient_name' => $recipient->full_name, 'token' => bin2hex(random_bytes(12))];
         }
         if ($operation === 'cash_ready') {
@@ -307,6 +310,11 @@ class TrancheWorkflow
                 'promised_date' => 'nullable|date_format:Y-m-d', 'reschedule_reason' => 'nullable|string|max:1000',
             ])->validate();
             if ($promise !== $tranche->promised_date?->toDateString()) {
+                \Illuminate\Support\Facades\Validator::make(['promised_date' => $promise], [
+                    'promised_date' => 'nullable|after_or_equal:today',
+                ], [
+                    'promised_date.after_or_equal' => 'Укажите сегодняшнюю или будущую дату оплаты.',
+                ])->validate();
                 if (! trim($data['reschedule_reason'] ?? '')) {
                     throw ValidationException::withMessages(['reschedule_reason' => 'Укажите причину изменения обещанного срока.']);
                 }

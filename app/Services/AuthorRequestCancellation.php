@@ -60,6 +60,24 @@ class AuthorRequestCancellation
         });
     }
 
+    /** Caller holds the workflow lock and has restored the locked request. */
+    public function cancelIfRestoredWithInactiveAuthor(ApprovalRequest $request, User $actor): bool
+    {
+        if (! $this->eligibleRequests()->whereKey($request->id)->exists()) {
+            return false;
+        }
+
+        $author = User::whereKey(array_filter([$request->applicant_id, $request->supply_applicant_id]))
+            ->where('is_active', false)->orderBy('id')->first();
+        if (! $author) {
+            return false;
+        }
+
+        $this->cancel($request, $actor, $author, 'deactivated');
+
+        return true;
+    }
+
     /** @return Builder<ApprovalRequest> */
     private function eligibleRequests(): Builder
     {

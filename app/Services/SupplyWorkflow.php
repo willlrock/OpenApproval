@@ -22,6 +22,18 @@ class SupplyWorkflow
             ->where(fn ($q) => $q->where('type', 'supply')->orWhereNotNull('supply_applicant_id'));
     }
 
+    public function queue(User $actor)
+    {
+        return $this->query($actor)->where(function ($queue) {
+            $queue->whereIn('status', [RequestStatus::PENDING_SUPPLY, RequestStatus::CANCELLED])
+                ->orWhereNotNull('supply_applicant_id')
+                ->orWhere(fn ($reapproval) => $reapproval->whereIn('status', RequestStatus::IN_APPROVAL)
+                    ->whereExists(fn ($history) => $history->selectRaw('1')->from('request_revisions')
+                        ->whereColumn('request_revisions.approval_request_id', 'approval_requests.id')
+                        ->where('snapshot->status', RequestStatus::PENDING_SUPPLY)));
+        });
+    }
+
     public function pending(int $id, User $actor, ?int $revision = null): ApprovalRequest
     {
         $request = $this->query($actor)->findOrFail($id);
@@ -157,7 +169,7 @@ class SupplyWorkflow
                 app(ManagementDocumentService::class)->captureApplicantSignature($request);
             }
             $request->approvals()->delete();
-            foreach ($data['approvers'] as $index => $approverId) {
+            foreach (array_values($data['approvers']) as $index => $approverId) {
                 $request->approvals()->create(['approver_id' => $approverId, 'level' => $index + 1, 'status' => 'pending']);
             }
             $request->tranches()->delete();

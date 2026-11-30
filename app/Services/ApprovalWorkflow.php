@@ -49,6 +49,10 @@ class ApprovalWorkflow
             if (! $approval) {
                 throw ValidationException::withMessages(['error' => 'У вас нет прав для согласования этой заявки.']);
             }
+            $next = $request->approvals()->whereKeyNot($approval->id)->where('status', '!=', 'approved')->orderBy('level')->first();
+            if ($next && ($next->status !== 'pending' || $next->level <= $approval->level)) {
+                throw ValidationException::withMessages(['error' => 'Маршрут согласования непоследователен. Обратитесь к администратору.']);
+            }
             if ($request->isManagementDocument() && app(ManagementDocumentService::class)->requiresPastDateConfirmation($request)) {
                 $reason = trim($pastDateReason ?? '');
                 if ($reason === '' || mb_strlen($reason) > 1000) {
@@ -67,7 +71,6 @@ class ApprovalWorkflow
                 app(ManagementDocumentService::class)->captureSignature($approval);
             }
             $approval->update(['status' => 'approved', 'action_date' => now(), 'comment' => $comment]);
-            $next = $request->approvals()->where('level', $approval->level + 1)->first();
             if ($next) {
                 $request->update(['expected_approval_level' => $next->level]);
             } elseif ($request->isManagementDocument()) {

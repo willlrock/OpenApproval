@@ -23,7 +23,9 @@ export function validateDraft(
     const blank = (value: unknown) =>
         value == null || String(value).trim() === '';
     const supply = p.type === 'supply';
-    const today = context.today ?? new Date().toLocaleDateString('sv-SE');
+    const today =
+        context.today ??
+        new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Tashkent' });
     const text = (
         key: string,
         value: unknown,

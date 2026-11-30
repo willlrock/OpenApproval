@@ -12,5 +12,6 @@
     "2026_11_16_000005_create_document_publications_table": "60b453703c2c100141ae35c83d8b045706f37b7d5100cdff006fe4bba7128eec",
     "2026_11_16_000006_track_draft_expiration_warnings": "2327c14dad6baaf3d479cd8ba5d9085f7b8d441d9e24b11c3cfc2d7513f7563c",
     "2026_11_19_000001_track_telegram_bot_blocks": "78d1bb6567a1252b82adaf75c5fea05e846f0d9d8969e79f657afe8a6480d11c",
-    "2026_11_25_000001_add_cash_handover_to_request_tranches": "9e987f472c802b2b95545b846b240fe1da5933730352570b3420de9e0f8ebfdf"
+    "2026_11_25_000001_add_cash_handover_to_request_tranches": "9e987f472c802b2b95545b846b240fe1da5933730352570b3420de9e0f8ebfdf",
+    "2026_11_30_000001_track_delivered_draft_expiration_warnings": "c06a009142222c4795e5394dbe38ed543a96b4c28e88c6890072c54ff6d79185"
 }

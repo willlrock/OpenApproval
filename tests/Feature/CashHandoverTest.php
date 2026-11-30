@@ -187,3 +187,24 @@ test('finance can choose a request participant who can confirm from the web with
     expect($this->tranche->fresh()->status)->toBe('paid')->and($this->request->fresh()->status)->toBe('paid');
     $this->assertDatabaseHas('request_effects', ['approval_request_id' => $this->request->id, 'event' => 'paid']);
 });
+
+test('cash preparation rejects inactive recipients without scheduling a handover', function () {
+    $this->recipient->update(['is_active' => false]);
+
+    $this->actingAs($this->finance)->putJson($this->financeUrl, [
+        'operation' => 'cash_ready', 'state_token' => $this->tranche->stateToken(),
+    ])->assertUnprocessable()->assertJsonValidationErrors('cash_recipient_id');
+
+    expect($this->tranche->fresh()->cash_handover)->toBeNull();
+    expect(DB::table('request_effects')->where('event', 'like', 'cash-ready:%')->exists())->toBeFalse();
+});
+
+test('payment export distinguishes a ready handover and a dispute without changing payment state', function () {
+    $this->tranche->update(['cash_handover' => ['prepared_at' => now()->toDateTimeString()]]);
+    $this->other->update(['status' => 'paid', 'cash_handover' => ['disputed_at' => now()->toDateTimeString()]]);
+    $export = new \App\Exports\TranchesExport($this->finance);
+
+    expect($export->map($this->tranche)[8])->toBe('Готово к выдаче')
+        ->and($export->map($this->other)[8])->toBe('Выдача оспорена')
+        ->and($this->other->fresh()->status)->toBe('paid');
+});

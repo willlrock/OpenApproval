@@ -24,7 +24,7 @@ class RequestDraftController extends Controller
         return Inertia::render('RequestDrafts/Index', [
             'drafts' => RequestDraft::where('user_id', $http->user()->id)->whereNull('submitted_request_id')->latest('updated_at')->get()->map(fn ($d) => [
                 'id' => $d->id, 'name' => $d->payload['title'] ?? $d->payload['items'][0]['name'] ?? 'Новая заявка', 'type' => $d->payload['type'] ?? 'approval', 'version' => $d->version, 'updated_at' => $d->updated_at->format('d.m.Y H:i'),
-                'expiring' => $d->updated_at->lte(now()->subDays(\App\Services\RequestDraftRetention::DAYS - \App\Services\RequestDraftRetention::WARNING_DAYS)),
+                'expiring' => $d->expiration_warning_delivered_at?->gte($d->updated_at) ?? false,
             ]),
             'submitted' => ApprovalRequest::submittedBy($http->user())->latest()->paginate(15)->through(fn ($r) => $r->only(['id', 'name', 'type', 'status', 'total_price', 'currency'])),
         ]);

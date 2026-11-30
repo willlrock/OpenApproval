@@ -20,10 +20,12 @@ class RequestDeletion
             abort_unless($actor?->isApproved() && $actor->isAdmin(), 403);
             $request = ApprovalRequest::onlyTrashed()->lockForUpdate()->findOrFail($id);
             $request->restore();
-            // A new generation prevents old in-flight workers closing the restored notice.
-            app(RequestHistory::class)->archive($request);
-            $request->update(['revision' => $request->revision + 1]);
-            app(ApprovalRouteRecovery::class)->reconcileRestored($request, $actor);
+            if (! app(AuthorRequestCancellation::class)->cancelIfRestoredWithInactiveAuthor($request, $actor)) {
+                // A new generation prevents old in-flight workers closing the restored notice.
+                app(RequestHistory::class)->archive($request);
+                $request->update(['revision' => $request->revision + 1]);
+                app(ApprovalRouteRecovery::class)->reconcileRestored($request, $actor);
+            }
             if ($request->status === RequestStatus::PENDING_APPROVAL) {
                 app(RequestCreationNotifier::class)->schedule($request);
             }

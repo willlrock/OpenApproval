@@ -522,3 +522,68 @@ test('finance empty queues and home button provide usable next steps', function 
     $dialog->handleMainChoice($bot);
     expect($filter === 'back_home' ? $dialog->ended : $dialog->recordedStep === 'handleMainChoice')->toBeTrue();
 })->with(['pending', 'paid', 'back_home']);
+
+test('approval pages keep long messages within Telegram limits and show replaced decisions', function (string $view) {
+    $long = str_repeat('<&😀', 65);
+    $oldest = $this->request->id;
+    foreach (range(1, 6) as $index) {
+        $request = $this->request->replicate();
+        $request->name = $long.' '.$index;
+        $request->save();
+        $decision = $request->approvals()->create(['approver_id' => $this->signer->id, 'level' => 1, 'status' => 'pending']);
+        if ($view === 'history') {
+            $decision->update(['status' => 'approved', 'comment' => 'Archived decision '.str_repeat('&😀', 600), 'action_date' => now()]);
+            app(\App\Services\RequestHistory::class)->archive($request);
+            $decision->delete();
+            $request->increment('revision');
+            $oldest = $index === 1 ? $request->id : $oldest;
+        }
+    }
+    [$bot, $state] = flowBot($this->signer);
+    $dialog = flowDialog('approvals');
+    dialogInput($dialog, $bot, $state, 'handleFilter', callback: "ma:{$view}");
+    $first = collect($state->messages)->pluck('text');
+    $keyboard = json_encode(end($state->messages)['reply_markup']);
+    expect($first->count())->toBeGreaterThan(1)
+        ->and($first->implode(''))->not->toContain("<b>#{$oldest}</b>")
+        ->and($keyboard)->toContain("ma:{$view}:2");
+    foreach ($first as $page) {
+        expect(strlen(mb_convert_encoding($page, 'UTF-16LE', 'UTF-8')) / 2)->toBeLessThanOrEqual(4096);
+    }
+
+    $state->messages = [];
+    dialogInput($dialog, $bot, $state, 'handleDetail', callback: "ma:{$view}:2");
+    $second = collect($state->messages)->pluck('text')->implode('');
+    expect($second)->toContain("<b>#{$oldest}</b>")
+        ->and(json_encode(end($state->messages)['reply_markup']))->toContain("ma:{$view}:1");
+    if ($view === 'history') {
+        expect($second)->toContain('Archived decision &amp;');
+        $this->signer->projects()->detach();
+        $state->messages = [];
+        dialogInput($dialog, $bot, $state, 'handleDetail', callback: 'ma:history');
+        expect(collect($state->messages)->pluck('text')->implode(''))->not->toContain('Archived decision');
+    }
+})->with(['active', 'history']);
+
+test('bank payment conflict returns to the refreshed list and accepts a new selection', function () {
+    $this->request->update(['status' => 'approved']);
+    [$bot, $state] = flowBot($this->finance);
+    $dialog = flowDialog('payment');
+    $dialog->start($bot, $this->request->id);
+    $callback = 'pay_tranche:'.$this->tranche->id;
+    dialogInput($dialog, $bot, $state, 'handleChoice', callback: $callback);
+    $oldToken = $dialog->trancheStateToken;
+    $this->tranche->update(['comment' => 'Updated by finance']);
+    $state->document = new \SergiX44\Nutgram\Telegram\Types\Media\Document;
+    $state->document->file_id = 'proof-file-id';
+
+    dialogInput($dialog, $bot, $state, 'handleProof');
+    expect($dialog->recordedStep)->toBe('handleChoice')
+        ->and($dialog->trancheStateToken)->toBeNull()
+        ->and($this->tranche->fresh()->status)->toBe('pending');
+
+    dialogInput($dialog, $bot, $state, 'handleChoice', callback: $callback);
+    expect($dialog->trancheStateToken)->not->toBe($oldToken);
+    dialogInput($dialog, $bot, $state, 'handleProof');
+    expect($this->tranche->fresh()->status)->toBe('paid');
+});

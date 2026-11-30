@@ -49,3 +49,32 @@ test('expiration warns once and waits seven days before removing a stale draft',
     $retention->run($notifier);
     expect($draft->fresh())->toBeNull();
 });
+
+test('stale drafts survive failed or unavailable delivery and legacy warning timestamps', function (bool $linked) {
+    $draft = RequestDraft::create(['id' => (string) Str::uuid(), 'user_id' => $this->author->id, 'payload' => []]);
+    $draft->forceFill(['updated_at' => now()->subDays(100), 'expiration_warned_at' => now()->subDays(10)])->save();
+    $telegramId = $this->author->telegram_id;
+    if (! $linked) {
+        $this->author->update(['telegram_id' => null]);
+    }
+    $failedBot = Mockery::mock(\SergiX44\Nutgram\Nutgram::class);
+    $failedBot->shouldReceive('sendMessage')->times($linked ? 1 : 0)->andThrow(new RuntimeException('Telegram unavailable'));
+    $retention = app(RequestDraftRetention::class);
+    $retention->run(new DeadlineNotifier($failedBot));
+
+    expect($draft->fresh()->expiration_warning_delivered_at)->toBeNull();
+    $this->travel(8)->days();
+    expect($draft->fresh())->not->toBeNull();
+
+    $this->author->update(['telegram_id' => $telegramId]);
+    fakeBot();
+    $notifier = app(DeadlineNotifier::class);
+    $retention->run($notifier);
+    expect($draft->fresh()->expiration_warning_delivered_at)->not->toBeNull();
+    $this->travel(6)->days();
+    $retention->run($notifier);
+    expect($draft->fresh())->not->toBeNull();
+    $this->travel(1)->days();
+    $retention->run($notifier);
+    expect($draft->fresh())->toBeNull();
+})->with([true, false]);

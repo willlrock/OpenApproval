@@ -296,3 +296,28 @@ test('website broadcasts explain why they were not sent', function (string $case
         expect(TelegramBroadcast::sole()->status)->toBe('cancelled');
     }
 })->with(['empty', 'unlinked', 'utf16', 'replayed', 'nobody']);
+
+test('web and Telegram reject past payment promises against the application day', function () {
+    $finance = makeUserWithRole('accountant');
+    $finance->projects()->attach($this->project);
+    $this->request->update(['status' => 'approved', 'transaction_type' => 'bank']);
+    $tranche = $this->request->tranches()->create(['amount' => 100, 'status' => 'pending']);
+    $date = today()->subDay();
+
+    $this->actingAs($finance)->putJson(route('finance.tranches.update', [$this->request, $tranche]), [
+        'operation' => 'promise', 'state_token' => $tranche->stateToken(),
+        'promised_date' => $date->toDateString(), 'reschedule_reason' => 'Past date',
+    ])->assertUnprocessable()->assertJsonValidationErrors('promised_date');
+
+    [$bot, $state] = flowBot($finance);
+    $dialog = flowDialog('payment');
+    $dialog->start($bot, $this->request->id);
+    $commit = collect(parityButtons(end($state->messages)['reply_markup']))
+        ->first(fn ($callback) => str_starts_with($callback, 'pay:commit:'));
+    dialogInput($dialog, $bot, $state, 'handleChoice', callback: $commit);
+    dialogInput($dialog, $bot, $state, 'handleCommitDate', $date->format('d.m.Y'));
+
+    expect($dialog->recordedStep)->toBe('handleCommitDate')
+        ->and($dialog->promisedDate)->toBeNull()
+        ->and($tranche->fresh()->promised_date)->toBeNull();
+});

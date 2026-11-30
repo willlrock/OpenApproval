@@ -136,7 +136,7 @@ class ApprovalRouteRecovery
             $this->assertChain($request, $ids);
             app(RequestHistory::class)->archive($request);
             $request->approvals()->delete();
-            foreach ($ids as $index => $approver) {
+            foreach (array_values($ids) as $index => $approver) {
                 $request->approvals()->create(['approver_id' => $approver, 'level' => $index + 1, 'status' => 'pending']);
             }
             $request->update(['revision' => $request->revision + 1, 'status' => RequestStatus::PENDING_APPROVAL, 'expected_approval_level' => 1,
