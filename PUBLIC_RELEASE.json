@@ -12,7 +12,7 @@
     "CONTRIBUTING.md": "bd81cb087e9d284b7a6f560b9c0dca77efb1cb9b61983a415d6ce49010197e6b",
     "Dockerfile": "3f15828aaa8af98bbbdb318a9849068b45896933517d3477384da3edf6b8ea2c",
     "LICENSE": "a115d7b95e561cd2f1d7a3bb4d4ad2637313e71ac1ed2b65a31d858afc2bd1f3",
-    "README.md": "4b68f914462a29b1466a55c7c93c294cbb89302becaf9f3b2c61b22e0907f87b",
+    "README.md": "4208e04dc3d492d50ece3e69274dc4ec12466093d0080182674caa5179b2ed13",
     "SECURITY.md": "55a44775d04e0376a68ce577d1ba31d45923d7526558d3333ec89334be63cb36",
     "app/Actions/Fortify/CreateNewUser.php": "026d01c10af37d162809fac4bd47b8e8bbfa6e5d40694e43e45582af2dd04baf",
     "app/Actions/Fortify/ResetUserPassword.php": "8786bb653f7da0c97b628ff7f1bebb6992739d470d4111499e1cbcaebfa87c58",
