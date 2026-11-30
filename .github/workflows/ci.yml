@@ -80,6 +80,10 @@ jobs:
         with:
           node-version: '22'
           cache: npm
+      - name: Install document conversion tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libreoffice-writer poppler-utils fonts-dejavu-core
       - run: composer install --no-interaction --prefer-dist
       - run: npm ci --no-audit --no-fund
       - name: Prepare isolated test configuration
