@@ -2,10 +2,9 @@
 
 namespace App\Imports;
 
-use Maatwebsite\Excel\Concerns\ToArray;
 use Maatwebsite\Excel\Concerns\WithHeadingRow;
 
-class ApprovalItemsImport implements ToArray, WithHeadingRow
+class ApprovalItemsImport implements WithHeadingRow
 {
     public static function readerType(?string $name): string
     {
@@ -16,10 +15,5 @@ class ApprovalItemsImport implements ToArray, WithHeadingRow
             'ods' => \Maatwebsite\Excel\Excel::ODS,
             default => throw new \InvalidArgumentException('Неподдерживаемый формат таблицы.'),
         };
-    }
-
-    public function array(array $array)
-    {
-        return $array;
     }
 }

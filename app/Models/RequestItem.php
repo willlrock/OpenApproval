@@ -19,7 +19,8 @@ class RequestItem extends Model
         'quantity' => 'float',
     ];
 
-    public function approvalRequest()
+    /** @return \Illuminate\Database\Eloquent\Relations\BelongsTo<ApprovalRequest, $this> */
+    public function approvalRequest(): \Illuminate\Database\Eloquent\Relations\BelongsTo
     {
         return $this->belongsTo(ApprovalRequest::class);
     }

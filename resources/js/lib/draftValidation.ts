@@ -1,4 +1,5 @@
 import { normalizeMoneyInput } from './draftInputs';
+import { lineAmountCents } from './requestMoney';
 
 export type DraftErrors = Record<string, string[]>;
 type Option = { id: number };
@@ -42,7 +43,7 @@ export function validateDraft(
         max: number,
         decimals: number,
     ) => {
-        if (blank(value)) return add(key, `Укажите ${label.toLowerCase()}.`);
+        if (blank(value)) return add(key, `Заполните поле «${label}».`);
         const n = Number(value);
         if (!Number.isFinite(n) || n < min || n > max)
             add(key, `${label}: число от ${min} до ${max}.`);
@@ -90,7 +91,7 @@ export function validateDraft(
             255,
             blank(p.supplier_id),
         );
-        text('supplier_inn', p.supplier_inn, 'ИНН', 30);
+        text('supplier_inn', p.supplier_inn, 'ИНН', 20);
     }
     const items = Array.isArray(p.items) ? p.items : [];
     if (!items.length || items.length > 100)
@@ -116,10 +117,9 @@ export function validateDraft(
                 1000000000,
                 2,
             );
-            total += Math.round(
-                Number(item.quantity) *
-                    Number(normalizeMoneyInput(item.price_per_unit)) *
-                    100,
+            total += lineAmountCents(
+                item.quantity,
+                normalizeMoneyInput(item.price_per_unit),
             );
         }
     });

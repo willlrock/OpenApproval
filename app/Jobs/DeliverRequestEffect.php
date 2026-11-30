@@ -2,6 +2,7 @@
 
 namespace App\Jobs;
 
+use App\Exceptions\RequestEffectDeliveryDeferred;
 use App\Services\RequestEffects;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
@@ -19,7 +20,18 @@ class DeliverRequestEffect implements ShouldBeUnique, ShouldQueue
 
     public int $uniqueFor = 600;
 
-    public function __construct(public int $effectId) {}
+    public function __construct(public int $effectId, bool $rendersManagementPdf = false)
+    {
+        if ($rendersManagementPdf) {
+            $this->timeout = self::managementPdfTimeout((int) config('management_documents.conversion_timeout'));
+            $this->uniqueFor = max($this->uniqueFor, $this->timeout + 30);
+        }
+    }
+
+    public static function managementPdfTimeout(int $converterTimeout): int
+    {
+        return 2 * max(1, $converterTimeout) + 45;
+    }
 
     public function uniqueId(): string
     {
@@ -33,6 +45,12 @@ class DeliverRequestEffect implements ShouldBeUnique, ShouldQueue
 
     public function handle(RequestEffects $effects): void
     {
-        $effects->deliver($this->effectId);
+        try {
+            $effects->deliver($this->effectId);
+        } catch (RequestEffectDeliveryDeferred) {
+            // Completed recipients are checkpointed; resume without reporting
+            // a normal time-slice as a failed delivery or repeating their PDFs.
+            $this->release(15);
+        }
     }
 }

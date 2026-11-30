@@ -2,6 +2,8 @@
 
 namespace App\Telegram\Conversations;
 
+use App\Concerns\ResilientCallbackAcknowledgements;
+use App\Concerns\ResilientTelegramReplies;
 use App\Models\User;
 use App\Services\ApprovalRouteRecovery;
 use App\Services\TelegramNotificationMessage;
@@ -13,6 +15,9 @@ use SergiX44\Nutgram\Telegram\Types\Keyboard\InlineKeyboardMarkup;
 
 class RecoverApprovalRoute extends Conversation
 {
+    use ResilientCallbackAcknowledgements;
+    use ResilientTelegramReplies;
+
     public int $requestId;
 
     public int $revision;
@@ -58,7 +63,7 @@ class RecoverApprovalRoute extends Conversation
         $keyboard = InlineKeyboardMarkup::make();
         foreach ($this->approvers as $index => $id) {
             $eligible = $data['eligible']->firstWhere('id', $id);
-            $person = $eligible?->full_name ?? $data['route']->firstWhere('id', $id)['name'] ?? '#'.$id;
+            $person = $eligible->full_name ?? $data['route']->firstWhere('id', $id)['name'] ?? '#'.$id;
             $lines[] = ($index + 1).'. '.$person.($eligible ? '' : ' · '.__('notifications.unavailable', [], $lang));
             $buttons = [InlineKeyboardButton::make('✕ '.mb_substr($person, 0, 35), callback_data: $this->callback('remove', $id))];
             if ($index > 0) {
@@ -82,7 +87,7 @@ class RecoverApprovalRoute extends Conversation
         $keyboard->addRow(InlineKeyboardButton::make(__('notifications.open_request', [], $lang), url: route('requests.detail', $this->requestId)));
         $pages = app(TelegramNotificationMessage::class)->pages(implode("\n", $lines));
         foreach ($pages as $i => $page) {
-            $bot->sendMessage($page, parse_mode: 'HTML', reply_markup: $i === array_key_last($pages) ? $keyboard : null);
+            $this->sendConversationMessage($bot, $page, parse_mode: 'HTML', reply_markup: $i === array_key_last($pages) ? $keyboard : null);
         }
         $this->next('handle');
     }
@@ -97,7 +102,7 @@ class RecoverApprovalRoute extends Conversation
         if (! $bot->isCallbackQuery()) {
             return;
         }
-        $bot->answerCallbackQuery();
+        $this->acknowledgeCallback($bot);
         $parts = explode(':', $bot->callbackQuery()->data ?? '');
         if (count($parts) !== 6 || $parts[0] !== 'route' || (int) $parts[1] !== $this->requestId
             || (int) $parts[2] !== $this->revision || (int) $parts[3] !== $this->sequence) {
@@ -113,7 +118,7 @@ class RecoverApprovalRoute extends Conversation
             $input = ['revision' => $this->revision, 'sequence' => $this->sequence];
             if ($action === 'submit' && $this->saved) {
                 $service->submit($this->requestId, $actor, $input);
-                $bot->sendMessage(__('notifications.route_resubmitted', [], $actor->lang ?? 'ru'));
+                $this->sendConversationMessage($bot, __('notifications.route_resubmitted', [], $actor->lang ?? 'ru'));
                 $this->end();
 
                 return;
@@ -147,10 +152,11 @@ class RecoverApprovalRoute extends Conversation
 
     private function error(Nutgram $bot, \Throwable $e): void
     {
+        app(\App\Services\TelegramOperationErrors::class)->reportUnexpected($e, 'request.route-recovery');
         $text = $e instanceof ValidationException ? implode("\n", array_merge(...array_values($e->errors())))
-            : __('notifications.route_changed', [], $this->actor($bot)->lang ?? 'ru');
+            : __('notifications.route_changed', [], User::where('telegram_id', $bot->userId())->value('lang') ?? 'ru');
         foreach (app(TelegramNotificationMessage::class)->pages($text) as $page) {
-            $bot->sendMessage($page, parse_mode: 'HTML');
+            $this->sendConversationMessage($bot, $page, parse_mode: 'HTML');
         }
         $this->end();
     }

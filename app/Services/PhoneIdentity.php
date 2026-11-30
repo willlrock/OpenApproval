@@ -12,6 +12,7 @@ use Illuminate\Validation\ValidationException;
 
 class PhoneIdentity
 {
+    /** @return Collection<int, User> */
     public function matches(string $phone, ?int $exceptId = null): Collection
     {
         $canonical = PhoneNumber::canonical($phone);

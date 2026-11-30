@@ -8,16 +8,24 @@ class Department extends Model
 {
     protected $fillable = ['project_id', 'name', 'is_active'];
 
+    /** @return \Illuminate\Database\Eloquent\Relations\BelongsTo<Project, $this> */
     public function project(): \Illuminate\Database\Eloquent\Relations\BelongsTo
     {
         return $this->belongsTo(Project::class);
     }
 
+    /** @return \Illuminate\Database\Eloquent\Relations\BelongsToMany<User, $this> */
     public function users(): \Illuminate\Database\Eloquent\Relations\BelongsToMany
     {
         return $this->belongsToMany(User::class);
     }
 
+    /**
+     * @template TModel of \Illuminate\Database\Eloquent\Model
+     *
+     * @param  \Illuminate\Database\Eloquent\Builder<TModel>  $query
+     * @return \Illuminate\Database\Eloquent\Builder<TModel>
+     */
     public function scopeActive($query)
     {
         return $query->where('is_active', true);
@@ -25,7 +33,9 @@ class Department extends Model
 
     public static function getForProject(?int $projectId): array
     {
-        if ($projectId === null) return [];
+        if ($projectId === null) {
+            return [];
+        }
 
         return static::where('project_id', $projectId)
             ->active()
@@ -43,7 +53,7 @@ class Department extends Model
     {
         return static::where('is_active', true)
             ->get()
-            ->map(fn($d) => $d->name)
+            ->map(fn ($d) => $d->name)
             ->toArray();
     }
 }

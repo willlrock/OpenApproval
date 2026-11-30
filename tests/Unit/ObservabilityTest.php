@@ -198,6 +198,40 @@ test('installed sentry sdk invokes the configured scrubber before the transport'
         ->and($transport->event->getRequest())->toBe([]);
 });
 
+test('exhausted delivery jobs emit a canonical Sentry signal without exception or message data', function (string $jobClass) {
+    config(['sentry.dsn' => 'https://public@example.com/1']);
+    $hub = Mockery::mock(Sentry\State\HubInterface::class);
+    $hub->shouldReceive('captureMessage')->once()->with('queue.job_failed', Mockery::type(Sentry\Severity::class))
+        ->andReturnUsing(function () use ($jobClass) {
+            expect(Context::get('job_class'))->toBe($jobClass)
+                ->and(Context::get('source'))->toBe('queue')
+                ->and(Context::get('queue'))->toBe('sync');
+
+            return new Sentry\EventId(str_repeat('a', 32));
+        });
+    app()->instance(Sentry\State\HubInterface::class, $hub);
+    $job = new SyncJob(app(), json_encode(['job' => 'Illuminate\\Queue\\CallQueuedHandler@call', 'displayName' => $jobClass, 'uuid' => 'delivery-final']), 'database', 'default');
+    Context::add('job_class', 'stale-job-context');
+    Event::dispatch(new JobFailed('database', $job, new RuntimeException('password=delivery-secret')));
+    expect(file_get_contents($this->logPath))->not->toContain('delivery-secret');
+})->with([
+    App\Jobs\DeliverRequestEffect::class,
+    App\Jobs\DeliverRequestCreationNotification::class,
+    App\Jobs\SendTelegramReply::class,
+]);
+
+test('Sentry final-delivery signal respects disabled reporting and ignores unrelated job failures', function (string $jobClass, ?string $dsn) {
+    config(['sentry.dsn' => $dsn]);
+    $hub = Mockery::mock(Sentry\State\HubInterface::class);
+    $hub->shouldNotReceive('captureMessage');
+    app()->instance(Sentry\State\HubInterface::class, $hub);
+    $job = new SyncJob(app(), json_encode(['job' => 'Illuminate\\Queue\\CallQueuedHandler@call', 'displayName' => $jobClass, 'uuid' => 'other-failure']), 'database', 'default');
+    Event::dispatch(new JobFailed('database', $job, new RuntimeException('private failure')));
+})->with([
+    [App\Jobs\RecordQueueHeartbeat::class, 'https://public@example.com/1'],
+    [App\Jobs\DeliverRequestEffect::class, null],
+]);
+
 class ObservabilityProbeJob implements Illuminate\Contracts\Queue\ShouldQueue
 {
     public static array $context = [];

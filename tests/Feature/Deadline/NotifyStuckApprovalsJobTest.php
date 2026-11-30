@@ -67,16 +67,22 @@ test('stuck approval (>24h) reminds approver and sets notified_at', function () 
     expect($approval->fresh()->notified_at)->not->toBeNull();
 });
 
-test('escalation (>48h) also pings admins', function () {
-    ['approver' => $approver] = makePendingApproval(hoursAgo: 60);
-    $admin = makeUserWithRole('admin');
+test('a long overdue approval only reminds the current approver', function (string $currentRole) {
+    ['request' => $request, 'approval' => $approval, 'approver' => $approver] = makePendingApproval(hoursAgo: 60);
+    $recipients = ['approver' => $approver];
+    foreach (['admin', 'superadmin'] as $role) {
+        $recipients[$role] = makeUserWithRole($role);
+        $recipients[$role]->projects()->attach($request->project_id);
+    }
+
+    $current = $recipients[$currentRole];
+    $approval->update(['approver_id' => $current->id]);
 
     (new NotifyStuckApprovalsJob())->handle($this->notifier);
 
-    // Approver получает напоминание + admin получает эскалацию
-    expect($this->bot->messagesTo($approver->telegram_id))->toHaveCount(1);
-    expect($this->bot->messagesTo($admin->telegram_id))->toHaveCount(1);
-});
+    expect($this->bot->messages)->toHaveCount(1)
+        ->and($this->bot->messagesTo($current->telegram_id))->toHaveCount(1);
+})->with(['approver', 'admin', 'superadmin']);
 
 test('cooldown prevents re-notification within window', function () {
     // notified 2 часа назад (cooldown 12ч) — должен быть пропущен
@@ -102,4 +108,16 @@ test('cooldown allows re-notification after window passes', function () {
     expect($this->bot->messagesTo($approver->telegram_id))->toHaveCount(1);
     // notified_at должен обновиться
     expect($approval->fresh()->notified_at->diffInMinutes(Carbon::now()))->toBeLessThan(2);
+});
+
+test('failed reminders remain eligible for the next delivery attempt', function () {
+    ['approval' => $approval, 'approver' => $approver] = makePendingApproval(hoursAgo: 30);
+    $failed = Mockery::mock(DeadlineNotifier::class);
+    $failed->shouldReceive('send')->once()->andReturn(false);
+    (new NotifyStuckApprovalsJob())->handle($failed);
+    expect($approval->fresh()->notified_at)->toBeNull();
+
+    (new NotifyStuckApprovalsJob())->handle($this->notifier);
+    expect($this->bot->messagesTo($approver->telegram_id))->toHaveCount(1)
+        ->and($approval->fresh()->notified_at)->not->toBeNull();
 });

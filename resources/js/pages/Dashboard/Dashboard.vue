@@ -1,106 +1,416 @@
 <script setup lang="ts">
-import { Link, router } from '@inertiajs/vue3';
-import {
-    Check,
-    Clock,
-    X,
-    BarChart3,
-    FolderOpen,
-    ClipboardList,
-} from 'lucide-vue-next';
-import { reactive } from 'vue';
+import { Link, router, usePage } from '@inertiajs/vue3';
+import { AlertTriangle, CheckCircle2 } from 'lucide-vue-next';
+import { computed, ref, watch } from 'vue';
 import CreateRequestMenu from '@/components/CreateRequestMenu.vue';
+import type { FilterField } from '@/components/FilterBar.vue';
+import FilterBar from '@/components/FilterBar.vue';
 import AppPage from '@/components/patterns/AppPage.vue';
+import BarList from '@/components/patterns/BarList.vue';
+import type { BarListItem } from '@/components/patterns/BarList.vue';
+import ChartCard from '@/components/patterns/ChartCard.vue';
+import ColumnChart from '@/components/patterns/ColumnChart.vue';
+import type { ColumnCategory } from '@/components/patterns/ColumnChart.vue';
+import ContentState from '@/components/patterns/ContentState.vue';
 import MoneyAmount from '@/components/patterns/MoneyAmount.vue';
 import PageHeader from '@/components/patterns/PageHeader.vue';
-import RequestStatusBadge from '@/components/patterns/RequestStatusBadge.vue';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import SegmentedBar from '@/components/patterns/SegmentedBar.vue';
+import type { Segment } from '@/components/patterns/SegmentedBar.vue';
+import { Button } from '@/components/ui/button';
+import { useListFeedback } from '@/composables/useListFeedback';
 import AppLayout from '@/layouts/AppLayout.vue';
-import { formatMoney as formatNumber } from '@/lib/requestPresentation';
-
+import { formatCount, pluralForm } from '@/lib/formatCount';
+import { RequestStatus } from '@/lib/requestLabels';
+import { formatMoney } from '@/lib/requestPresentation';
+import {
+    dashboard as dashboardRoute,
+    myApprovals as myApprovalsRoute,
+    requests as requestsRoute,
+} from '@/routes';
 import type { BreadcrumbItem } from '@/types';
 
-interface Stats {
-    totalRequests: number;
-    approvedRequests: number;
-    paidRequests: number;
-    rejectedRequests: number;
-    revisionRequests: number;
-    pendingRequests: number;
-    supplyRequests: number;
-    totalUsers: number;
-    approverCount: number;
-}
-
-interface MonthStat {
-    month: string;
-    total: number;
+type Money = {
     approved: number;
+    paid: number;
+    remaining: number;
+    overdue: number;
     rejected: number;
-}
+};
+type DueBucket =
+    | 'overdue'
+    | 'rejected'
+    | 'week1'
+    | 'week2'
+    | 'week3'
+    | 'week4'
+    | 'later'
+    | 'undated';
 
 interface ProjectStat {
     id: number;
     name: string;
     total_count: number;
-    approved_count: number;
-    rejected_count: number;
-    pending_count: number;
     approved_sums: Record<string, number>;
-}
-
-interface RecentRequest {
-    id: number;
-    type: string;
-    name: string;
-    status: string;
-    total_price: number | null;
-    currency: string | null;
-    project: string | null;
-    applicant: string | null;
-    created_at: string;
 }
 
 const props = defineProps<{
     filters: Record<string, string>;
     projects: { id: number; name: string }[];
     role: string;
-    myQueue: { id: number; name: string }[];
-    stats: Stats;
-    financialSummary: Record<
-        string,
-        { approved: number; paid: number; remaining: number; overdue: number }
-    >;
+    myQueueCount: number;
+    counts: Record<string, number>;
+    stuckAfterHours: number;
+    financialSummary: Record<string, Money>;
     attention: {
         overduePayment: number;
+        paymentRejected: number;
         overdueSupply: number;
         stuckApproval: number;
     };
     paymentDataIssues: number;
-    paymentActivity: Record<string, number>;
     undatedPayments: number;
-    monthlyStats: MonthStat[];
-    currencySums: Record<string, number>;
     projectStats: ProjectStat[];
-    recentRequests: RecentRequest[];
+    charts: {
+        months: { key: string; label: string }[];
+        moneyByMonth: Record<string, { approved: number[]; paid: number[] }>;
+        decisionDays: { median: number | null; count: number }[];
+        paymentsDue: Record<string, Record<DueBucket, number>>;
+    };
 }>();
 
-const filters = reactive({
-    project_id: props.filters.project_id || '',
+// ── Filters: one row above everything they scope ─────────────────────────
+const filters = ref<Record<string, string>>({
+    project_id: props.filters.project_id || 'all',
     date_from: props.filters.date_from || '',
     date_to: props.filters.date_to || '',
 });
-function listUrl(extra: Record<string, string> = {}) {
-    return (
-        '/dashboard/requests?' +
-        new URLSearchParams({ ...props.filters, ...extra }).toString()
+const filterFields = computed<FilterField[]>(() => [
+    {
+        key: 'project_id',
+        label: 'Проект',
+        options: [
+            { value: 'all', label: 'Все доступные' },
+            ...props.projects.map((p) => ({
+                value: String(p.id),
+                label: p.name,
+            })),
+        ],
+    },
+    { key: 'date_from', label: 'Период с', type: 'date' },
+    { key: 'date_to', label: 'Период по', type: 'date' },
+]);
+const { loading: refreshing, error: refreshError } = useListFeedback(
+    dashboardRoute().url,
+);
+const filterErrors = ref<Record<string, string>>({});
+const page = usePage();
+watch(
+    () => props.filters,
+    (value) => {
+        if (Object.keys(page.props.errors ?? {}).length) return;
+        filterErrors.value = {};
+        filters.value = {
+            project_id: value.project_id || 'all',
+            date_from: value.date_from || '',
+            date_to: value.date_to || '',
+        };
+    },
+);
+function applyFilters() {
+    filterErrors.value = {};
+    if (
+        filters.value.date_from &&
+        filters.value.date_to &&
+        filters.value.date_from > filters.value.date_to
+    ) {
+        filterErrors.value = {
+            date_to: 'Конец периода должен быть не раньше его начала.',
+        };
+        return;
+    }
+    const params = Object.fromEntries(
+        Object.entries(filters.value).filter(
+            ([, value]) => value && value !== 'all',
+        ),
     );
+    router.get(dashboardRoute().url, params, {
+        preserveState: true,
+        preserveScroll: true,
+        replace: true,
+        onError: (errors) => {
+            filterErrors.value = errors;
+        },
+    });
 }
-const breadcrumbs: BreadcrumbItem[] = [{ title: 'Обзор', href: '/dashboard' }];
+function resetFilters() {
+    filters.value = { project_id: 'all', date_from: '', date_to: '' };
+    applyFilters();
+}
+/**
+ * «Все заявки» narrowed to what a tile or chart part shows. Current work
+ * (attention, what is due) is not limited by the creation period.
+ */
+function listUrl(extra: Record<string, string> = {}, withPeriod = true) {
+    const scope = { ...props.filters };
+    if (!withPeriod) {
+        delete scope.date_from;
+        delete scope.date_to;
+    }
+    return requestsRoute.url({ query: { ...scope, ...extra } });
+}
+const breadcrumbs: BreadcrumbItem[] = [
+    { title: 'Обзор', href: dashboardRoute().url },
+];
 
-function maxMonthValue(): number {
-    return Math.max(...props.monthlyStats.map((s: MonthStat) => s.total), 1);
-}
+// ── What needs me: only non-zero tiles; a calm line otherwise ────────────
+const attentionTiles = computed(() =>
+    [
+        {
+            label: 'Ждут вашего решения',
+            count: props.myQueueCount,
+            href: myApprovalsRoute().url,
+            description: 'Во всех проектах, на вашем этапе согласования.',
+        },
+        {
+            label: 'Просрочена оплата',
+            count: props.attention.overduePayment,
+            href: listUrl({ attention: 'overdue-payment' }, false),
+            description: 'Согласованный срок оплаты истёк.',
+        },
+        {
+            label: 'Отказано в оплате',
+            count: props.attention.paymentRejected,
+            href: listUrl({ attention: 'payment-rejected' }, false),
+            description: 'Есть транши, по которым требуется решение.',
+        },
+        {
+            label: 'Задержана поставка',
+            count: props.attention.overdueSupply,
+            href: listUrl({ attention: 'overdue-supply' }, false),
+            description: 'Срок поставщика истёк, дата получения не указана.',
+        },
+        {
+            label: 'Задержано согласование',
+            count: props.attention.stuckApproval,
+            href: listUrl({ attention: 'stuck-approval' }, false),
+            description: `Текущий этап ждёт решения ${props.stuckAfterHours} ч или дольше.`,
+        },
+    ].filter((tile) => tile.count > 0),
+);
+
+// ── Currency: amounts in different currencies are never added up ─────────
+const currencies = computed(() =>
+    [
+        ...new Set([
+            ...Object.keys(props.financialSummary),
+            ...Object.keys(props.charts.moneyByMonth),
+            ...Object.keys(props.charts.paymentsDue),
+        ]),
+    ].sort((a, b) => (a === 'UZS' ? -1 : b === 'UZS' ? 1 : a.localeCompare(b))),
+);
+const currency = ref('');
+watch(
+    currencies,
+    (list) => {
+        if (!list.includes(currency.value)) currency.value = list[0] ?? '';
+    },
+    { immediate: true },
+);
+const money = (value: number) => `${formatMoney(value)} ${currency.value}`;
+const summary = computed<Money>(
+    () =>
+        props.financialSummary[currency.value] ?? {
+            approved: 0,
+            paid: 0,
+            remaining: 0,
+            overdue: 0,
+            rejected: 0,
+        },
+);
+
+// ── Charts ───────────────────────────────────────────────────────────────
+// «сен 2026» → «сен» with the year underneath where it changes.
+const monthCategories = computed<ColumnCategory[]>(() =>
+    props.charts.months.map((month, index) => {
+        const [name, year] = month.label.split(' ');
+        const previousYear = props.charts.months[index - 1]?.key.slice(0, 4);
+        return {
+            label: name,
+            sublabel: previousYear === month.key.slice(0, 4) ? '' : year,
+        };
+    }),
+);
+
+const moneySeries = computed(() => {
+    const data = props.charts.moneyByMonth[currency.value];
+    const zero = props.charts.months.map(() => 0);
+    return [
+        {
+            label: 'Согласовано',
+            color: 'var(--viz-series-1)',
+            values: data?.approved ?? zero,
+        },
+        {
+            label: 'Оплачено',
+            color: 'var(--viz-series-2)',
+            values: data?.paid ?? zero,
+        },
+    ];
+});
+
+// Ordered from what is already late to what has no date. The bars carry no
+// links: amounts are per currency, while request lists are not, so a list
+// would not explain the bar. The tiles above open the overdue and refused queues.
+const dueBuckets: { key: DueBucket; label: string; color?: string }[] = [
+    { key: 'overdue', label: 'Просрочено', color: 'var(--viz-critical)' },
+    {
+        key: 'rejected',
+        label: 'Отказ в оплате, ждёт решения',
+        color: 'var(--viz-serious)',
+    },
+    { key: 'week1', label: 'В ближайшие 7 дней' },
+    { key: 'week2', label: 'Через 8–14 дней' },
+    { key: 'week3', label: 'Через 15–21 день' },
+    { key: 'week4', label: 'Через 22–30 дней' },
+    { key: 'later', label: 'Позже чем через 30 дней' },
+    { key: 'undated', label: 'Без срока', color: 'var(--viz-muted)' },
+];
+const dueItems = computed<BarListItem[]>(() => {
+    const data = props.charts.paymentsDue[currency.value];
+    return dueBuckets.map((bucket) => ({
+        label: bucket.label,
+        value: data?.[bucket.key] ?? 0,
+        color: bucket.color,
+    }));
+});
+const dueTotal = computed(() =>
+    dueItems.value.reduce((sum, item) => sum + item.value, 0),
+);
+
+// One block per status, so each opens exactly the list it counts. Paused
+// approval and cancellation share the colour of their family (as the status
+// badges do) and appear only when they have requests.
+const stageList: {
+    status: string;
+    label: string;
+    color: string;
+    darkInk?: boolean;
+    optional?: boolean;
+}[] = [
+    {
+        status: RequestStatus.PENDING_APPROVAL,
+        label: 'На согласовании',
+        color: 'var(--viz-stage-approval)',
+        darkInk: true,
+    },
+    {
+        status: RequestStatus.APPROVAL_PAUSED,
+        label: 'Согласование приостановлено',
+        color: 'var(--viz-stage-approval)',
+        darkInk: true,
+        optional: true,
+    },
+    {
+        status: RequestStatus.REVISION_REQUESTED,
+        label: 'На доработке',
+        color: 'var(--viz-stage-revision)',
+    },
+    {
+        status: RequestStatus.PENDING_SUPPLY,
+        label: 'В снабжении',
+        color: 'var(--viz-stage-supply)',
+    },
+    {
+        status: RequestStatus.APPROVED,
+        label: 'Утверждены, ждут оплаты',
+        color: 'var(--viz-stage-approved)',
+    },
+    {
+        status: RequestStatus.PAID,
+        label: 'Оплачены',
+        color: 'var(--viz-stage-paid)',
+    },
+    {
+        status: RequestStatus.REJECTED,
+        label: 'Отклонены',
+        color: 'var(--viz-stage-stopped)',
+    },
+    {
+        status: RequestStatus.CANCELLED,
+        label: 'Отменены',
+        color: 'var(--viz-muted)',
+        optional: true,
+    },
+];
+const stages = computed<Segment[]>(() =>
+    stageList
+        .filter((stage) => !stage.optional || props.counts[stage.status])
+        .map((stage) => ({
+            label: stage.label,
+            color: stage.color,
+            darkInk: stage.darkInk,
+            value: props.counts[stage.status] ?? 0,
+            href: listUrl({ status: stage.status }),
+        })),
+);
+
+// What «за период» means on this page, in words.
+const periodText = computed(() => {
+    const day = (value: string) =>
+        new Date(`${value}T00:00:00`).toLocaleDateString('ru-RU');
+    const { date_from: from, date_to: to } = props.filters;
+    if (from && to) return `с ${day(from)} по ${day(to)}`;
+    if (from) return `с ${day(from)}`;
+    if (to) return `по ${day(to)}`;
+    return '';
+});
+
+// Top projects by approved amount; the tail folds into one row. Bars carry
+// no link: a project's list holds every status, not just the approved sums.
+const projectBars = computed<BarListItem[]>(() => {
+    const ranked = props.projectStats
+        .map((project) => ({
+            label: project.name,
+            value: Number(project.approved_sums[currency.value] ?? 0),
+        }))
+        .filter((item) => item.value > 0)
+        .sort((a, b) => b.value - a.value);
+    if (ranked.length <= 7) return ranked;
+    const rest = ranked.slice(6);
+    return [
+        ...ranked.slice(0, 6),
+        {
+            label: `Другие проекты (${rest.length})`,
+            value: rest.reduce((sum, item) => sum + item.value, 0),
+        },
+    ];
+});
+const singleProject = computed(() => Boolean(props.filters.project_id));
+
+// Same-day decisions read as zero days: when every median is under a day,
+// the chart counts hours instead.
+const waitInHours = computed(() =>
+    props.charts.decisionDays.every(
+        (month) => month.median == null || month.median < 1,
+    ),
+);
+const waitValue = (median: number | null) =>
+    median == null ? null : waitInHours.value ? median * 24 : median;
+const waitSeries = computed(() => [
+    {
+        label: 'Медиана',
+        color: 'var(--viz-series-1)',
+        values: props.charts.decisionDays.map((month) =>
+            waitValue(month.median),
+        ),
+    },
+]);
+const wait = (value: number) =>
+    waitInHours.value
+        ? value < 1
+            ? 'меньше часа'
+            : `${Math.round(value)} ч`
+        : `${value.toLocaleString('ru-RU', { maximumFractionDigits: 1 })} дн.`;
 </script>
 
 <template>
@@ -108,637 +418,393 @@ function maxMonthValue(): number {
         <AppPage>
             <PageHeader
                 title="Обзор"
-                description="Текущая работа и состояние заявок по выбранному проекту и периоду."
-                ><template #actions><CreateRequestMenu /></template
-            ></PageHeader>
-            <form
-                @submit.prevent="router.get('/dashboard', filters)"
-                class="flex flex-wrap items-end gap-3 rounded-xl border bg-muted/30 p-4"
+                description="Текущая работа по проекту и аналитика за выбранный период."
+                class="max-sm:flex-col max-sm:gap-3"
             >
-                <label class="grid gap-1 text-sm"
-                    >Проект<select
-                        v-model="filters.project_id"
-                        class="rounded border bg-background p-2"
-                    >
-                        <option value="">Все доступные</option>
-                        <option v-for="p in projects" :key="p.id" :value="p.id">
-                            {{ p.name }}
-                        </option>
-                    </select></label
-                >
-                <label class="grid gap-1 text-sm"
-                    >Созданы с<input
-                        type="date"
-                        v-model="filters.date_from"
-                        class="rounded border bg-background p-2"
-                /></label>
-                <label class="grid gap-1 text-sm"
-                    >По<input
-                        type="date"
-                        v-model="filters.date_to"
-                        class="rounded border bg-background p-2"
-                /></label>
-                <button
-                    class="rounded bg-primary px-4 py-2 text-primary-foreground"
-                >
-                    Применить</button
-                ><Link href="/dashboard" class="p-2 text-sm underline"
-                    >Сбросить</Link
-                >
-            </form>
-            <section
-                v-if="role === 'approver' || myQueue.length"
-                class="rounded-xl border border-primary/30 p-5"
+                <template #actions><CreateRequestMenu /></template>
+                <template #meta
+                    ><ContentState
+                        v-if="refreshing"
+                        kind="loading"
+                        layout="inline"
+                        message="Обновляем обзор…"
+                /></template>
+            </PageHeader>
+            <FilterBar
+                v-model:values="filters"
+                :fields="filterFields"
+                @apply="applyFilters"
+                @reset="resetFilters"
+            />
+            <ContentState
+                v-if="refreshError"
+                kind="error"
+                layout="notice"
+                :message="refreshError"
             >
-                <h2 class="text-lg font-semibold">Ждут вашего решения</h2>
-                <p class="mt-1 text-sm text-muted-foreground">
-                    Первые 10 заявок на вашем текущем этапе согласования.
-                </p>
-                <p v-if="!myQueue.length" class="mt-4">Очередь пуста.</p>
-                <Link
-                    v-for="r in myQueue"
-                    :key="r.id"
-                    :href="'/dashboard/requests/' + r.id"
-                    class="mt-2 block rounded border p-3 hover:bg-muted"
-                    >#{{ r.id }} · {{ r.name }} →</Link
+                <template #actions
+                    ><Button
+                        variant="outline"
+                        :disabled="refreshing"
+                        @click="applyFilters"
+                        >Повторить</Button
+                    ></template
                 >
-            </section>
+            </ContentState>
+            <ContentState
+                v-if="Object.keys(filterErrors).length"
+                kind="error"
+                layout="notice"
+            >
+                <p>Проверьте фильтры. Показаны предыдущие данные.</p>
+                <ul class="mt-2 list-inside list-disc">
+                    <li v-for="(error, key) in filterErrors" :key="key">
+                        {{ error }}
+                    </li>
+                </ul>
+            </ContentState>
+
             <div
-                v-if="role === 'accountant' || role === 'treasurer'"
-                class="rounded-xl bg-primary p-5 text-primary-foreground"
+                v-if="currencies.length > 1"
+                class="flex flex-wrap items-center gap-2"
             >
-                <h2 class="text-lg font-semibold">Рабочая очередь оплат</h2>
-                <p class="mt-1">
-                    Проверьте остатки и просрочку ниже, затем откройте платежи.
-                </p>
-                <Link
-                    href="/finance/requests"
-                    class="mt-3 inline-block underline"
-                    >Перейти к оплатам →</Link
+                <span class="text-sm text-muted-foreground">Валюта</span>
+                <div
+                    role="radiogroup"
+                    aria-label="Валюта"
+                    class="inline-flex flex-wrap rounded-lg border p-0.5"
                 >
-            </div>
-            <section aria-label="Требует внимания">
-                <h2 class="mb-3 text-lg font-semibold">Требует внимания</h2>
-                <p
-                    v-if="
-                        !attention.overduePayment &&
-                        !attention.overdueSupply &&
-                        !attention.stuckApproval
-                    "
-                    class="mb-3 text-sm text-muted-foreground"
-                >
-                    Просроченных оплат, поставок и задержанных согласований нет.
-                </p>
-                <div class="grid gap-3 sm:grid-cols-3">
-                    <Link
-                        v-for="card in [
-                            {
-                                label: 'Просрочена оплата',
-                                count: attention.overduePayment,
-                                filter: 'overdue-payment',
-                            },
-                            {
-                                label: 'Задержана поставка',
-                                count: attention.overdueSupply,
-                                filter: 'overdue-supply',
-                            },
-                            {
-                                label: 'Зависло согласование',
-                                count: attention.stuckApproval,
-                                filter: 'stuck-approval',
-                            },
-                        ]"
-                        :key="card.filter"
-                        :href="listUrl({ attention: card.filter })"
+                    <button
+                        v-for="code in currencies"
+                        :key="code"
+                        type="button"
+                        role="radio"
+                        :aria-checked="currency === code"
+                        class="min-h-11 rounded-md px-3 text-sm sm:min-h-9"
                         :class="
-                            card.count
-                                ? 'border-amber-600/50 bg-amber-50 dark:bg-amber-950/30'
-                                : 'bg-muted/20'
+                            currency === code
+                                ? 'bg-primary text-primary-foreground'
+                                : 'text-muted-foreground hover:bg-muted'
                         "
-                        class="rounded-xl border p-4 transition hover:bg-muted focus-visible:outline-2"
+                        @click="currency = code"
                     >
-                        <p class="text-sm">{{ card.label }}</p>
-                        <p class="text-lg font-semibold tabular-nums">
-                            {{ card.count }}
-                        </p>
-                        <span class="text-xs text-muted-foreground"
-                            >Открыть заявки →</span
-                        >
-                    </Link>
+                        {{ code }}
+                    </button>
                 </div>
-            </section>
-            <section aria-label="Состояние заявок" class="flex flex-wrap gap-2">
-                <Link
-                    v-for="card in [
-                        {
-                            label: 'Всего заявок',
-                            count: stats.totalRequests,
-                            status: '',
-                        },
-                        {
-                            label: 'На согласовании',
-                            count: stats.pendingRequests,
-                            status: 'pending_approval',
-                        },
-                        {
-                            label: 'Утверждены',
-                            count: stats.approvedRequests,
-                            status: 'approved',
-                        },
-                        {
-                            label: 'Полностью оплачены',
-                            count: stats.paidRequests,
-                            status: 'paid',
-                        },
-                        {
-                            label: 'На доработке',
-                            count: stats.revisionRequests,
-                            status: 'revision_requested',
-                        },
-                        {
-                            label: 'Отклонены',
-                            count: stats.rejectedRequests,
-                            status: 'rejected',
-                        },
-                        {
-                            label: 'В снабжении',
-                            count: stats.supplyRequests,
-                            status: 'pending_supply',
-                        },
-                    ]"
-                    :key="card.label"
-                    :href="listUrl({ status: card.status })"
-                    class="flex items-center gap-3 rounded-lg bg-muted/40 px-3 py-2 hover:bg-muted focus-visible:outline-2"
+            </div>
+
+            <!-- Current work: what is open now in the project; the period does not apply. -->
+            <section aria-labelledby="work-title" class="space-y-4">
+                <div>
+                    <h2 id="work-title" class="text-lg font-semibold">
+                        Текущая работа
+                    </h2>
+                    <p class="mt-1 text-sm text-muted-foreground">
+                        Что открыто сейчас по выбранному проекту. Период на этот
+                        раздел не влияет.
+                    </p>
+                </div>
+                <p
+                    v-if="!attentionTiles.length"
+                    class="flex items-start gap-2 rounded-xl border bg-muted/20 px-4 py-3 text-sm text-muted-foreground"
                 >
-                    <p class="text-sm text-muted-foreground">
-                        {{ card.label }}
+                    <CheckCircle2
+                        class="mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400"
+                        aria-hidden="true"
+                    />
+                    Решений от вас не ждут. Нет просроченных оплат, отказов в
+                    оплате, задержанных поставок и согласований.
+                </p>
+                <ul
+                    v-else
+                    aria-label="Требует внимания"
+                    class="grid gap-3 sm:grid-cols-2 xl:grid-cols-5"
+                >
+                    <li v-for="tile in attentionTiles" :key="tile.label">
+                        <Link
+                            :href="tile.href"
+                            class="group flex h-full flex-col rounded-xl border border-amber-600/50 bg-amber-50 p-4 transition hover:bg-muted focus-visible:outline-2 dark:bg-amber-950/30"
+                        >
+                            <span class="text-sm group-hover:underline">{{
+                                tile.label
+                            }}</span>
+                            <span class="mt-1 text-2xl font-semibold">{{
+                                tile.count
+                            }}</span>
+                            <span class="mt-1 text-xs text-muted-foreground">{{
+                                tile.description
+                            }}</span>
+                        </Link>
+                    </li>
+                </ul>
+                <ChartCard
+                    v-if="currencies.length"
+                    title="Что предстоит оплатить"
+                    :description="`Остаток по утверждённым заявкам по сроку оплаты, ${currency}. Транши с отказом ждут решения и показаны отдельно.`"
+                    :busy="refreshing"
+                    :table="{
+                        columns: ['Срок', 'К оплате'],
+                        rows: dueItems.map((item) => [
+                            item.label,
+                            formatMoney(item.value),
+                        ]),
+                    }"
+                >
+                    <BarList
+                        v-if="dueTotal"
+                        :items="dueItems"
+                        :format="money"
+                    />
+                    <p v-else class="text-sm text-muted-foreground">
+                        Неоплаченных утверждённых заявок нет.
                     </p>
-                    <p class="text-lg font-semibold tabular-nums">
-                        {{ card.count }}
-                    </p>
-                </Link>
+                </ChartCard>
             </section>
 
-            <details class="rounded-xl border bg-card p-4">
-                <summary class="cursor-pointer font-semibold">
-                    Расходы и платежи — подробная сводка
-                </summary>
-                <div class="mt-4 space-y-4">
-                    <p class="text-sm text-muted-foreground">
-                        Расходы и накопленные оплаты относятся к заявкам,
-                        созданным за выбранный период. Платежи по дате оплаты
-                        показывают отдельный оборот независимо от даты создания
-                        заявки.
+            <!-- Analytics: requests created in the period, decisions and payments made in it. -->
+            <section aria-labelledby="period-title" class="space-y-4">
+                <div>
+                    <h2 id="period-title" class="text-lg font-semibold">
+                        Аналитика за период{{
+                            periodText ? ` ${periodText}` : ''
+                        }}
+                    </h2>
+                    <p class="mt-1 text-sm text-muted-foreground">
+                        {{
+                            periodText
+                                ? 'Суммы и этапы — по заявкам, созданным за эти дни. Графики решений и платежей — по дате самого решения или платежа.'
+                                : 'Период не задан: суммы и этапы — за всё время, графики по месяцам — за последние полгода.'
+                        }}
                     </p>
-                    <Card>
-                        <CardHeader
-                            ><CardTitle class="text-base"
-                                >Согласованные расходы и оплата</CardTitle
-                            >
-                            <p class="text-sm text-muted-foreground">
-                                Оплата по отметкам траншей, включая частичные
-                                платежи. Приказы не входят в денежные
-                                показатели.
-                            </p>
-                        </CardHeader>
-                        <CardContent>
-                            <p
-                                v-if="paymentDataIssues"
-                                class="mb-4 rounded-lg border border-amber-500/50 p-3 text-sm"
-                                role="status"
-                            >
-                                В {{ paymentDataIssues }} заявках суммы траншей
-                                или отметки оплаты расходятся с заявкой. Данные
-                                требуют сверки; отсутствующие оплаты не
-                                подставляются автоматически.
-                            </p>
-                            <div
-                                v-if="Object.keys(financialSummary).length"
-                                class="overflow-x-auto"
-                            >
-                                <table class="w-full text-sm">
-                                    <thead>
-                                        <tr
-                                            class="border-b text-left text-muted-foreground"
-                                        >
-                                            <th class="p-3">Валюта</th>
-                                            <th class="p-3 text-right">
-                                                Согласовано
-                                            </th>
-                                            <th class="p-3 text-right">
-                                                Отмечено оплаченным
-                                            </th>
-                                            <th class="p-3 text-right">
-                                                Осталось оплатить
-                                            </th>
-                                            <th class="p-3 text-right">
-                                                Из них просрочено
-                                            </th>
-                                        </tr>
-                                    </thead>
-                                    <tbody>
-                                        <tr
-                                            v-for="(
-                                                row, currency
-                                            ) in financialSummary"
-                                            :key="currency"
-                                            class="border-b last:border-0"
-                                        >
-                                            <th class="p-3 text-left">
-                                                {{ currency }}
-                                            </th>
-                                            <td
-                                                class="p-3 text-right tabular-nums"
-                                            >
-                                                {{ formatNumber(row.approved) }}
-                                            </td>
-                                            <td
-                                                class="p-3 text-right tabular-nums"
-                                            >
-                                                {{ formatNumber(row.paid) }}
-                                            </td>
-                                            <td
-                                                class="p-3 text-right font-semibold tabular-nums"
-                                            >
-                                                {{
-                                                    formatNumber(row.remaining)
-                                                }}
-                                            </td>
-                                            <td
-                                                class="p-3 text-right tabular-nums"
-                                                :class="
-                                                    row.overdue
-                                                        ? 'text-red-600 dark:text-red-400'
-                                                        : ''
-                                                "
-                                            >
-                                                {{ formatNumber(row.overdue) }}
-                                            </td>
-                                        </tr>
-                                    </tbody>
-                                </table>
-                            </div>
-                            <p v-else class="text-sm text-muted-foreground">
-                                Согласованных расходов пока нет.
-                            </p>
-                        </CardContent>
-                    </Card>
-                    <section class="rounded-xl border p-5">
-                        <h2 class="font-semibold">Платежи по дате оплаты</h2>
-                        <p class="mt-1 text-sm text-muted-foreground">
-                            За выбранный период и проект, независимо от даты
-                            создания заявки. По отметкам в системе.
-                        </p>
-                        <div class="mt-4 flex flex-wrap gap-6">
-                            <p
-                                v-for="(amount, currency) in paymentActivity"
-                                :key="currency"
-                                class="text-xl font-semibold"
-                            >
-                                {{ formatNumber(amount) }}
-                                <span class="text-sm font-normal">{{
-                                    currency
-                                }}</span>
-                            </p>
-                            <p
-                                v-if="!Object.keys(paymentActivity).length"
-                                class="text-sm text-muted-foreground"
-                            >
-                                Платежей с известной датой за этот период нет.
-                            </p>
-                        </div>
-                        <p
-                            v-if="undatedPayments"
-                            class="mt-3 text-sm text-amber-700 dark:text-amber-400"
-                        >
-                            {{ undatedPayments }} старых отметок оплаты без даты
-                            в этом проекте не включены в оборот. Их суммы учтены
-                            выше; даты требуют сверки.
-                        </p>
-                    </section>
                 </div>
-            </details>
-            <details
-                v-if="stats.totalRequests"
-                class="rounded-xl border bg-card p-4"
-            >
-                <summary class="cursor-pointer font-semibold">
-                    Динамика и распределение по проектам
-                </summary>
-                <div class="mt-4">
-                    <div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
-                        <!-- Monthly Chart -->
-                        <Card>
-                            <CardHeader>
-                                <CardTitle
-                                    class="flex items-center gap-2 text-sm"
-                                >
-                                    <BarChart3 class="h-4 w-4" />
-                                    Заявки за последние 6 месяцев · по дате
-                                    создания
-                                </CardTitle>
-                            </CardHeader>
-                            <CardContent>
-                                <div class="space-y-3">
-                                    <div
-                                        v-for="stat in monthlyStats"
-                                        :key="stat.month"
-                                        class="flex items-center gap-3"
-                                    >
-                                        <span
-                                            class="w-20 shrink-0 text-xs text-muted-foreground"
-                                            >{{ stat.month }}</span
-                                        >
-                                        <div
-                                            class="flex h-6 flex-1 items-center gap-1"
-                                        >
-                                            <div
-                                                class="h-5 rounded-l bg-emerald-500 dark:bg-emerald-600"
-                                                :style="{
-                                                    width:
-                                                        (stat.approved /
-                                                            maxMonthValue()) *
-                                                            100 +
-                                                        '%',
-                                                    minWidth: stat.approved
-                                                        ? '4px'
-                                                        : '0',
-                                                }"
-                                            ></div>
-                                            <div
-                                                class="h-5 bg-red-400 dark:bg-red-600"
-                                                :style="{
-                                                    width:
-                                                        (stat.rejected /
-                                                            maxMonthValue()) *
-                                                            100 +
-                                                        '%',
-                                                    minWidth: stat.rejected
-                                                        ? '4px'
-                                                        : '0',
-                                                }"
-                                            ></div>
-                                            <div
-                                                class="h-5 rounded-r bg-muted"
-                                                :style="{
-                                                    width:
-                                                        ((stat.total -
-                                                            stat.approved -
-                                                            stat.rejected) /
-                                                            maxMonthValue()) *
-                                                            100 +
-                                                        '%',
-                                                    minWidth:
-                                                        stat.total -
-                                                            stat.approved -
-                                                            stat.rejected >
-                                                        0
-                                                            ? '4px'
-                                                            : '0',
-                                                }"
-                                            ></div>
-                                        </div>
-                                        <span
-                                            class="w-8 text-right text-xs font-medium text-foreground"
-                                            >{{ stat.total }}</span
-                                        >
-                                    </div>
-                                </div>
-                                <div
-                                    class="mt-4 flex items-center gap-4 text-xs text-muted-foreground"
-                                >
-                                    <span class="flex items-center gap-1"
-                                        ><span
-                                            class="h-3 w-3 rounded bg-emerald-500"
-                                        ></span>
-                                        Согласовано, включая оплаченные</span
-                                    >
-                                    <span class="flex items-center gap-1"
-                                        ><span
-                                            class="h-3 w-3 rounded bg-red-400"
-                                        ></span>
-                                        Отклонено</span
-                                    >
-                                    <span class="flex items-center gap-1"
-                                        ><span
-                                            class="h-3 w-3 rounded bg-muted"
-                                        ></span>
-                                        Прочее</span
-                                    >
-                                </div>
-                            </CardContent>
-                        </Card>
 
-                        <!-- Project Stats -->
-                        <Card>
-                            <CardHeader>
-                                <CardTitle
-                                    class="flex items-center gap-2 text-sm"
-                                >
-                                    <FolderOpen class="h-4 w-4" />
-                                    По проектам
-                                </CardTitle>
-                            </CardHeader>
-                            <CardContent>
-                                <div class="space-y-3">
-                                    <div
-                                        v-for="project in projectStats"
-                                        :key="project.id"
-                                        class="rounded-lg bg-muted p-3"
-                                    >
-                                        <div
-                                            class="mb-2 flex items-center justify-between"
-                                        >
-                                            <span
-                                                class="text-sm font-medium text-foreground"
-                                                >{{ project.name }}</span
-                                            >
-                                            <span
-                                                class="text-xs text-muted-foreground"
-                                                >{{
-                                                    project.total_count
-                                                }}
-                                                заявок</span
-                                            >
-                                        </div>
-                                        <div
-                                            class="flex items-center gap-3 text-xs"
-                                        >
-                                            <span
-                                                class="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400"
-                                            >
-                                                <Check class="h-3 w-3" />
-                                                {{ project.approved_count }}
-                                                согласовано
-                                            </span>
-                                            <span
-                                                class="inline-flex items-center gap-1 text-red-500 dark:text-red-400"
-                                            >
-                                                <X class="h-3 w-3" />
-                                                {{ project.rejected_count }}
-                                                отклонено
-                                            </span>
-                                            <span
-                                                class="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400"
-                                            >
-                                                <Clock class="h-3 w-3" />
-                                                {{ project.pending_count }} в
-                                                ожидании
-                                            </span>
-                                        </div>
-                                        <div
-                                            v-if="
-                                                Object.keys(
-                                                    project.approved_sums,
-                                                ).length
-                                            "
-                                            class="mt-2 flex flex-wrap gap-2"
-                                        >
-                                            <span
-                                                v-for="(
-                                                    sum, cur
-                                                ) in project.approved_sums"
-                                                :key="cur"
-                                                class="rounded bg-emerald-50 px-2 py-0.5 text-xs text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300"
-                                            >
-                                                {{ cur }}:
-                                                {{ formatNumber(Number(sum)) }}
-                                            </span>
-                                        </div>
-                                    </div>
-                                    <p
-                                        v-if="!projectStats.length"
-                                        class="py-4 text-center text-sm text-muted-foreground"
-                                    >
-                                        Нет проектов
-                                    </p>
-                                </div>
-                            </CardContent>
-                        </Card>
-                    </div>
-                </div>
-            </details>
-            <!-- Recent Requests -->
-            <Card>
-                <CardHeader class="flex-row items-center justify-between">
-                    <CardTitle class="flex items-center gap-2 text-sm">
-                        <ClipboardList class="h-4 w-4" />
-                        Последние заявки
-                    </CardTitle>
-                    <Link
-                        :href="listUrl()"
-                        class="text-xs text-muted-foreground transition-colors hover:text-foreground hover:underline"
-                        >Все заявки →</Link
-                    >
-                </CardHeader>
-                <CardContent>
-                    <div class="overflow-x-auto">
-                        <table class="w-full text-sm">
-                            <thead>
-                                <tr class="border-b border-border">
-                                    <th
-                                        class="px-3 py-2 text-left text-xs font-medium text-muted-foreground"
-                                    >
-                                        ID
-                                    </th>
-                                    <th
-                                        class="px-3 py-2 text-left text-xs font-medium text-muted-foreground"
-                                    >
-                                        Наименование
-                                    </th>
-                                    <th
-                                        class="px-3 py-2 text-left text-xs font-medium text-muted-foreground"
-                                    >
-                                        Проект
-                                    </th>
-                                    <th
-                                        class="px-3 py-2 text-left text-xs font-medium text-muted-foreground"
-                                    >
-                                        Заявитель
-                                    </th>
-                                    <th
-                                        class="px-3 py-2 text-left text-xs font-medium text-muted-foreground"
-                                    >
-                                        Сумма
-                                    </th>
-                                    <th
-                                        class="px-3 py-2 text-left text-xs font-medium text-muted-foreground"
-                                    >
-                                        Статус
-                                    </th>
-                                    <th
-                                        class="px-3 py-2 text-left text-xs font-medium text-muted-foreground"
-                                    >
-                                        Дата
-                                    </th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                <tr
-                                    v-for="req in recentRequests"
-                                    :key="req.id"
-                                    class="border-b border-border/50 transition-colors hover:bg-accent"
-                                >
-                                    <td class="px-3 py-2.5">
-                                        <Link
-                                            :href="`/dashboard/requests/${req.id}`"
-                                            class="font-medium text-foreground hover:underline"
-                                            >#{{ req.id }}</Link
-                                        >
-                                    </td>
-                                    <td
-                                        class="max-w-80 min-w-52 px-3 py-2.5 text-foreground"
-                                    >
-                                        <Link
-                                            :href="`/dashboard/requests/${req.id}`"
-                                            class="font-medium break-words hover:underline"
-                                            >{{ req.name }}</Link
-                                        >
-                                    </td>
-                                    <td
-                                        class="px-3 py-2.5 text-muted-foreground"
-                                    >
-                                        {{ req.project ?? '—' }}
-                                    </td>
-                                    <td
-                                        class="px-3 py-2.5 text-muted-foreground"
-                                    >
-                                        {{ req.applicant ?? '—' }}
-                                    </td>
-                                    <td
-                                        class="px-3 py-2.5 font-medium text-foreground"
-                                    >
-                                        <template v-if="req.total_price != null"
-                                            ><MoneyAmount
-                                                nowrap
-                                                :amount="req.total_price"
-                                                :currency="req.currency"
-                                                currency-class="text-inherit"
-                                        /></template>
-                                        <template v-else>—</template>
-                                    </td>
-                                    <td class="px-3 py-2.5">
-                                        <RequestStatusBadge
-                                            :status="req.status"
-                                        />
-                                    </td>
-                                    <td
-                                        class="px-3 py-2.5 text-xs text-muted-foreground"
-                                    >
-                                        {{ req.created_at }}
-                                    </td>
-                                </tr>
-                            </tbody>
-                        </table>
-                        <p
-                            v-if="!recentRequests.length"
-                            class="py-8 text-center text-sm text-muted-foreground"
+                <template v-if="currencies.length">
+                    <dl class="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                        <div
+                            v-for="tile in [
+                                {
+                                    label: 'Согласовано',
+                                    value: summary.approved,
+                                },
+                                {
+                                    label: periodText
+                                        ? 'Оплачено по заявкам периода'
+                                        : 'Оплачено',
+                                    value: summary.paid,
+                                },
+                                {
+                                    label: 'Не оплачено',
+                                    value: summary.remaining,
+                                },
+                            ]"
+                            :key="tile.label"
+                            class="rounded-xl border bg-card p-4"
                         >
-                            Нет заявок
+                            <dt class="text-sm text-muted-foreground">
+                                {{ tile.label }}
+                            </dt>
+                            <dd class="mt-1 text-xl font-semibold sm:text-2xl">
+                                <MoneyAmount
+                                    :amount="tile.value"
+                                    :currency="currency"
+                                    class="normal-nums"
+                                />
+                            </dd>
+                        </div>
+                        <div
+                            class="rounded-xl border p-4"
+                            :class="
+                                summary.overdue
+                                    ? 'border-red-600/40 bg-red-50 dark:bg-red-950/30'
+                                    : 'bg-card'
+                            "
+                        >
+                            <dt
+                                class="flex items-center gap-1.5 text-sm text-muted-foreground"
+                            >
+                                <AlertTriangle
+                                    v-if="summary.overdue"
+                                    class="size-4 text-red-700 dark:text-red-400"
+                                    aria-hidden="true"
+                                />Просрочено к оплате
+                            </dt>
+                            <dd class="mt-1 text-xl font-semibold sm:text-2xl">
+                                <MoneyAmount
+                                    :amount="summary.overdue"
+                                    :currency="currency"
+                                    class="normal-nums"
+                                />
+                            </dd>
+                        </div>
+                    </dl>
+                    <p class="text-sm text-muted-foreground">
+                        Суммы — по заявкам, созданным
+                        {{ periodText ? 'за эти дни' : 'за всё время' }};
+                        согласованная сумма включает уже оплаченные заявки.
+                        <template v-if="periodText">
+                            «Оплачено по заявкам периода» учитывает все платежи
+                            по этим заявкам, в том числе более поздние. График
+                            «Сколько согласовали и оплатили» считает платежи,
+                            сделанные в эти дни, — в том числе по более ранним
+                            заявкам.
+                        </template>
+                        <template v-if="summary.rejected">
+                            В «Не оплачено» входят транши с отказом в оплате:
+                            <MoneyAmount
+                                :amount="summary.rejected"
+                                :currency="currency"
+                                class="font-medium text-foreground"
+                            />.
+                        </template>
+                    </p>
+                    <p
+                        v-if="paymentDataIssues"
+                        class="rounded-lg border border-amber-500/50 p-3 text-sm"
+                        role="status"
+                    >
+                        В
+                        {{
+                            formatCount(paymentDataIssues, [
+                                'заявке',
+                                'заявках',
+                                'заявках',
+                            ])
+                        }}
+                        суммы траншей или отметки оплаты расходятся с заявкой.
+                        Данные требуют сверки.
+                    </p>
+                </template>
+
+                <!-- items-start: an opened table grows its own card, not its neighbour. -->
+                <div class="grid items-start gap-4 lg:grid-cols-2">
+                    <ChartCard
+                        v-if="currencies.length"
+                        title="Сколько согласовали и оплатили"
+                        :description="`По месяцам, ${currency}. Согласовано — по дате создания заявки, оплачено — по дате платежа.`"
+                        :busy="refreshing"
+                        :table="{
+                            columns: ['Месяц', 'Согласовано', 'Оплачено'],
+                            rows: charts.months.map((month, i) => [
+                                month.label,
+                                formatMoney(moneySeries[0].values[i]),
+                                formatMoney(moneySeries[1].values[i]),
+                            ]),
+                        }"
+                    >
+                        <ColumnChart
+                            :categories="monthCategories"
+                            :series="moneySeries"
+                            :format="money"
+                        />
+                        <template v-if="undatedPayments" #footer>
+                            <p
+                                class="mt-3 text-xs text-amber-700 dark:text-amber-400"
+                            >
+                                {{
+                                    formatCount(undatedPayments, [
+                                        'старая отметка',
+                                        'старые отметки',
+                                        'старых отметок',
+                                    ])
+                                }}
+                                оплаты без даты
+                                {{
+                                    pluralForm(undatedPayments, [
+                                        'не показана',
+                                        'не показаны',
+                                        'не показаны',
+                                    ])
+                                }}
+                                по месяцам;
+                                {{
+                                    pluralForm(undatedPayments, [
+                                        'её сумма учтена',
+                                        'их суммы учтены',
+                                        'их суммы учтены',
+                                    ])
+                                }}
+                                в «Оплачено» выше.
+                            </p>
+                        </template>
+                    </ChartCard>
+
+                    <ChartCard
+                        title="Сколько ждут решения согласующего"
+                        :description="`Медиана ${waitInHours ? 'часов' : 'дней'} от начала этапа до решения, по месяцу решения.`"
+                        :busy="refreshing"
+                        :table="{
+                            columns: ['Месяц', 'Медиана', 'Решений'],
+                            rows: charts.months.map((month, i) => [
+                                month.label,
+                                charts.decisionDays[i].median == null
+                                    ? '—'
+                                    : wait(
+                                          waitValue(
+                                              charts.decisionDays[i].median,
+                                          )!,
+                                      ),
+                                charts.decisionDays[i].count,
+                            ]),
+                        }"
+                    >
+                        <ColumnChart
+                            v-if="charts.decisionDays.some((m) => m.count)"
+                            :categories="monthCategories"
+                            :series="waitSeries"
+                            :format="wait"
+                            missing="нет решений"
+                            show-zero
+                        />
+                        <p v-else class="text-sm text-muted-foreground">
+                            Решений за период нет.
                         </p>
-                    </div>
-                </CardContent>
-            </Card>
+                    </ChartCard>
+
+                    <ChartCard
+                        title="Где заявки сейчас"
+                        description="Текущий статус заявок, созданных за период. Каждый блок открывает свой список."
+                        :busy="refreshing"
+                        class="lg:col-span-2"
+                    >
+                        <SegmentedBar
+                            :segments="stages"
+                            empty="Заявок за выбранный период нет."
+                        />
+                    </ChartCard>
+
+                    <ChartCard
+                        v-if="currencies.length"
+                        title="Куда уходят деньги"
+                        :description="`Согласованные суммы по проектам, ${currency}.`"
+                        :busy="refreshing"
+                        class="lg:col-span-2"
+                        :table="{
+                            columns: ['Проект', 'Согласовано'],
+                            rows: projectBars.map((item) => [
+                                item.label,
+                                formatMoney(item.value),
+                            ]),
+                        }"
+                    >
+                        <p
+                            v-if="singleProject"
+                            class="text-sm text-muted-foreground"
+                        >
+                            Показан один проект. Сбросьте фильтр «Проект», чтобы
+                            сравнить проекты.
+                        </p>
+                        <BarList
+                            v-else-if="projectBars.length"
+                            :items="projectBars"
+                            :format="money"
+                        />
+                        <p v-else class="text-sm text-muted-foreground">
+                            Согласованных расходов в {{ currency }} за период
+                            нет.
+                        </p>
+                    </ChartCard>
+                </div>
+            </section>
         </AppPage>
     </AppLayout>
 </template>

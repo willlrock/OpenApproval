@@ -2,12 +2,17 @@
 
 namespace App\Telegram\Conversations;
 
-use App\Concerns\ConversationHelpers;
+use App\Concerns\ResilientCallbackAcknowledgements;
+use App\Concerns\ResilientTelegramReplies;
 use App\Helpers\BotLang;
 use App\Models\ApprovalRequest;
 use App\Models\Project;
+use App\Models\Role;
 use App\Models\Supplier;
 use App\Models\User;
+use App\Services\TelegramOperationErrors;
+use App\Services\UserAdministration;
+use App\Support\RequestStatus;
 use SergiX44\Nutgram\Conversations\Conversation;
 use SergiX44\Nutgram\Nutgram;
 use SergiX44\Nutgram\Telegram\Types\Keyboard\InlineKeyboardButton;
@@ -15,16 +20,31 @@ use SergiX44\Nutgram\Telegram\Types\Keyboard\InlineKeyboardMarkup;
 
 class AdminPanel extends Conversation
 {
-    use ConversationHelpers;
+    public ?int $pendingSupplierDeletionId = null;
+
+    use ResilientCallbackAcknowledgements;
+    use ResilientTelegramReplies;
 
     public ?int $editingUserId = null;
+
+    protected ?int $projectMenuUserId = null;
+
+    protected ?string $projectMenuToken = null;
+
+    public static function beginRename(Nutgram $bot, int $id): void
+    {
+        $conversation = $bot->getContainer()->get(self::class);
+        $conversation->editingUserId = $id;
+        $conversation->step = 'askUserName';
+        $conversation($bot);
+    }
 
     public function start(Nutgram $bot)
     {
         $user = User::where('telegram_id', $bot->userId())->first();
-        if (! $user || ! in_array($user->role, ['admin', 'superadmin', 'supplier'])) {
+        if (! $user?->isApproved() || ! in_array($user->role, ['admin', 'superadmin', 'supplier'])) {
             $lang = BotLang::getLang($bot);
-            $bot->sendMessage(__('bot.adm_no_access', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.adm_no_access', [], $lang));
             $this->end();
 
             return;
@@ -34,7 +54,7 @@ class AdminPanel extends Conversation
 
         $keyboard = InlineKeyboardMarkup::make();
 
-        if (in_array($user->role, ['admin', 'superadmin'])) {
+        if ($user->isAdmin()) {
             $keyboard
                 ->addRow(InlineKeyboardButton::make(__('bot.adm_manage_pool_btn', [], $lang), callback_data: 'adm:manage_pool'))
                 ->addRow(InlineKeyboardButton::make(__('bot.adm_stats_btn', [], $lang), callback_data: 'adm:stats'))
@@ -46,12 +66,16 @@ class AdminPanel extends Conversation
 
         $keyboard->addRow(InlineKeyboardButton::make(__('bot.adm_suppliers_btn', [], $lang), callback_data: 'adm:suppliers'));
 
-        $bot->sendMessage(__('bot.adm_title', [], $lang), parse_mode: 'HTML', reply_markup: $keyboard);
+        $this->sendConversationMessage($bot, __('bot.adm_title', [], $lang), parse_mode: 'HTML', reply_markup: $keyboard);
         $this->next('handleMainChoice');
     }
 
     public function handleMainChoice(Nutgram $bot)
     {
+        if (! $this->authorize($bot, true)) {
+            return;
+        }
+
         if (! $bot->isCallbackQuery()) {
             return;
         }
@@ -62,7 +86,10 @@ class AdminPanel extends Conversation
         }
 
         $choice = explode(':', $data)[1];
-        $bot->answerCallbackQuery();
+        if ($choice !== 'suppliers' && ! $this->authorize($bot)) {
+            return;
+        }
+        $this->acknowledgeCallback($bot);
 
         match ($choice) {
             'manage_pool' => $this->managePool($bot),
@@ -114,12 +141,16 @@ class AdminPanel extends Conversation
 
         $keyboard->addRow(InlineKeyboardButton::make(__('bot.adm_back_btn', [], $lang), callback_data: 'pool_edit:back'));
 
-        $bot->sendMessage(__('bot.adm_pool_header', [], $lang), parse_mode: 'HTML', reply_markup: $keyboard);
+        $this->sendConversationMessage($bot, __('bot.adm_pool_header', [], $lang), parse_mode: 'HTML', reply_markup: $keyboard);
         $this->next('handlePoolEdit');
     }
 
     public function handlePoolEdit(Nutgram $bot)
     {
+        if (! $this->authorize($bot, false)) {
+            return;
+        }
+
         $lang = BotLang::getLang($bot);
 
         if (! $bot->isCallbackQuery()) {
@@ -132,7 +163,7 @@ class AdminPanel extends Conversation
         }
 
         $value = explode(':', $data)[1];
-        $bot->answerCallbackQuery();
+        $this->acknowledgeCallback($bot);
 
         if ($value === 'back') {
             $this->start($bot);
@@ -143,13 +174,20 @@ class AdminPanel extends Conversation
         $userId = (int) $value;
         $user = User::find($userId);
         if (! $user) {
-            $bot->sendMessage(__('bot.adm_user_not_found', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.adm_user_not_found', [], $lang));
             $this->start($bot);
 
             return;
         }
 
-        $this->editingUserId = $userId;
+        $this->showUserCard($bot, $user);
+    }
+
+    protected function showUserCard(Nutgram $bot, User $user): void
+    {
+        $actor = User::where('telegram_id', $bot->userId())->first();
+        $lang = $actor->lang ?? 'ru';
+        $this->editingUserId = $user->id;
 
         $roleLabels = [
             'superadmin' => __('bot.adm_role_superadmin', [], $lang),
@@ -169,11 +207,16 @@ class AdminPanel extends Conversation
             ->addRow(InlineKeyboardButton::make(__('bot.adm_back_to_list_btn', [], $lang), callback_data: 'set_role:back'))
             ->addRow(InlineKeyboardButton::make(__('bot.adm_user_projects_btn', [], $lang), callback_data: 'adm:user_projects_direct'));
 
-        $bot->sendMessage(
+        if ($actor && app(UserAdministration::class)->canRename($actor, $user)) {
+            $keyboard->addRow(InlineKeyboardButton::make(__('bot.reg_edit_name_btn', [], $lang), callback_data: "user_rename:{$user->id}"));
+        }
+
+        $this->sendConversationMessage(
+            $bot,
             __('bot.adm_user_card', [
-                'name' => htmlspecialchars($user->full_name),
+                'name' => e($user->full_name ?: '—'),
                 'role' => $currentRole,
-                'title' => $user->title ?? '—',
+                'title' => e($user->title ?? '—'),
             ], $lang),
             parse_mode: 'HTML',
             reply_markup: $keyboard
@@ -181,8 +224,64 @@ class AdminPanel extends Conversation
         $this->next('handleUserAction');
     }
 
+    protected function askUserName(Nutgram $bot): void
+    {
+        $actor = User::where('telegram_id', $bot->userId())->first();
+        $lang = $actor->lang ?? 'ru';
+        $target = User::find($this->editingUserId);
+        if (! $actor || ! $target || ! app(UserAdministration::class)->canRename($actor, $target)) {
+            $this->sendConversationMessage($bot, __('bot.cb_no_permission', [], $lang));
+            $this->end();
+
+            return;
+        }
+
+        $this->sendConversationMessage($bot, __('bot.adm_rename_prompt', ['name' => $target->full_name ?: '—'], $lang));
+        $this->next('handleUserName');
+    }
+
+    public function handleUserName(Nutgram $bot): void
+    {
+        if ($bot->isCallbackQuery()) {
+            $this->acknowledgeCallback($bot);
+
+            return;
+        }
+        if ($this->isCancelled($bot)) {
+            return;
+        }
+        $actor = User::where('telegram_id', $bot->userId())->first();
+        $lang = $actor->lang ?? 'ru';
+        if (! $actor || $this->editingUserId === null) {
+            $this->sendConversationMessage($bot, __('bot.cb_no_permission', [], $lang));
+            $this->end();
+
+            return;
+        }
+        $name = $this->validateText($bot, $bot->message()?->text, __('bot.field_full_name', [], $lang), 255);
+        if ($name === null) {
+            return;
+        }
+
+        try {
+            $user = app(UserAdministration::class)->rename($actor, $this->editingUserId, $name);
+        } catch (\Throwable $error) {
+            $this->sendConversationMessage($bot, app(TelegramOperationErrors::class)->message($error, 'bot.cb_no_permission', $lang, 'user.rename'));
+            $this->end();
+
+            return;
+        }
+
+        $this->sendConversationMessage($bot, __('bot.adm_name_saved', [], $lang));
+        $this->showUserCard($bot, $user);
+    }
+
     public function handleUserAction(Nutgram $bot)
     {
+        if (! $this->authorize($bot, false)) {
+            return;
+        }
+
         if (! $bot->isCallbackQuery()) {
             return;
         }
@@ -195,7 +294,7 @@ class AdminPanel extends Conversation
         }
 
         if ($data === 'adm:user_projects_direct') {
-            $bot->answerCallbackQuery();
+            $this->acknowledgeCallback($bot);
             $this->manageUserProjects($bot);
 
             return;
@@ -204,6 +303,10 @@ class AdminPanel extends Conversation
 
     public function handleSetRole(Nutgram $bot)
     {
+        if (! $this->authorize($bot, false)) {
+            return;
+        }
+
         $lang = BotLang::getLang($bot);
 
         if (! $bot->isCallbackQuery()) {
@@ -216,7 +319,7 @@ class AdminPanel extends Conversation
         }
 
         $role = explode(':', $data)[1];
-        $bot->answerCallbackQuery();
+        $this->acknowledgeCallback($bot);
 
         if ($role === 'back') {
             $this->managePool($bot);
@@ -226,8 +329,8 @@ class AdminPanel extends Conversation
 
         $actor = User::where('telegram_id', $bot->userId())->first();
         // Role restriction: only superadmin can assign admin/superadmin
-        if (in_array($role, ['admin', 'superadmin']) && $actor?->role !== 'superadmin') {
-            $bot->sendMessage(__('bot.adm_role_restricted', [], $lang));
+        if (Role::isAdministrative($role) && $actor?->role !== 'superadmin') {
+            $this->sendConversationMessage($bot, __('bot.adm_role_restricted', [], $lang));
             $this->managePool($bot);
 
             return;
@@ -235,15 +338,15 @@ class AdminPanel extends Conversation
 
         $user = User::find($this->editingUserId);
         if (! $user) {
-            $bot->sendMessage(__('bot.adm_user_not_found', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.adm_user_not_found', [], $lang));
             $this->end();
 
             return;
         }
 
-        $roleModel = \App\Models\Role::where('name', $role)->first();
+        $roleModel = Role::where('name', $role)->first();
         if (! $roleModel) {
-            $bot->sendMessage(__('bot.adm_role_not_found', ['role' => $role], $lang));
+            $this->sendConversationMessage($bot, __('bot.adm_role_not_found', ['role' => $role], $lang));
             $this->end();
 
             return;
@@ -252,11 +355,11 @@ class AdminPanel extends Conversation
         try {
             app(\App\Services\UserAdministration::class)->update($actor, $user->id, ['role_id' => $roleModel->id]);
         } catch (\Illuminate\Validation\ValidationException $e) {
-            $bot->sendMessage(implode("\n", \Illuminate\Support\Arr::flatten($e->errors())));
+            $this->sendConversationMessage($bot, implode("\n", \Illuminate\Support\Arr::flatten($e->errors())));
 
             return;
-        } catch (\Throwable) {
-            $bot->sendMessage(__('bot.adm_role_restricted', [], $lang));
+        } catch (\Throwable $error) {
+            $this->sendConversationMessage($bot, app(\App\Services\TelegramOperationErrors::class)->message($error, 'bot.adm_role_restricted', $lang, 'user.role'));
 
             return;
         }
@@ -270,7 +373,8 @@ class AdminPanel extends Conversation
         ];
         $roleLabel = $roleLabels[$role] ?? $role;
 
-        $bot->sendMessage(
+        $this->sendConversationMessage(
+            $bot,
             __('bot.adm_role_changed', ['name' => htmlspecialchars($user->full_name), 'role' => $roleLabel], $lang),
             parse_mode: 'HTML'
         );
@@ -279,6 +383,10 @@ class AdminPanel extends Conversation
 
     public function handleSetTitle(Nutgram $bot)
     {
+        if (! $this->authorize($bot, false)) {
+            return;
+        }
+
         $lang = BotLang::getLang($bot);
 
         if (! $bot->message()?->text) {
@@ -296,15 +404,15 @@ class AdminPanel extends Conversation
                 }
                 try {
                     app(\App\Services\UserAdministration::class)->update($actor, $user->id, ['title' => $text]);
-                } catch (\Throwable) {
-                    $bot->sendMessage(__('bot.adm_role_restricted', [], $lang));
+                } catch (\Throwable $error) {
+                    $this->sendConversationMessage($bot, app(\App\Services\TelegramOperationErrors::class)->message($error, 'bot.adm_role_restricted', $lang, 'user.title'));
 
                     return;
                 }
-                $bot->sendMessage(__('bot.adm_title_saved', ['title' => htmlspecialchars($text)], $lang), parse_mode: 'HTML');
+                $this->sendConversationMessage($bot, __('bot.adm_title_saved', ['title' => htmlspecialchars($text)], $lang), parse_mode: 'HTML');
             }
         } else {
-            $bot->sendMessage(__('bot.adm_skipped', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.adm_skipped', [], $lang));
         }
 
         $this->askManageProjects($bot);
@@ -320,17 +428,21 @@ class AdminPanel extends Conversation
                 InlineKeyboardButton::make(__('bot.adm_home_btn', [], $lang), callback_data: 'adm:back_home')
             );
 
-        $bot->sendMessage(__('bot.adm_ask_projects_msg', [], $lang), reply_markup: $keyboard);
+        $this->sendConversationMessage($bot, __('bot.adm_ask_projects_msg', [], $lang), reply_markup: $keyboard);
         $this->next('handleManageProjectsChoice');
     }
 
     public function handleManageProjectsChoice(Nutgram $bot)
     {
+        if (! $this->authorize($bot, false)) {
+            return;
+        }
+
         if (! $bot->isCallbackQuery()) {
             return;
         }
         $data = $bot->callbackQuery()->data;
-        $bot->answerCallbackQuery();
+        $this->acknowledgeCallback($bot);
 
         if ($data === 'adm:user_projects') {
             $this->manageUserProjects($bot);
@@ -352,6 +464,8 @@ class AdminPanel extends Conversation
 
         $projects = Project::all();
         $userProjects = $user->projects()->pluck('projects.id')->toArray();
+        $this->projectMenuUserId = $user->id;
+        $this->projectMenuToken = bin2hex(random_bytes(12));
 
         $keyboard = InlineKeyboardMarkup::make();
         foreach ($projects as $project) {
@@ -360,14 +474,15 @@ class AdminPanel extends Conversation
             $keyboard->addRow(
                 InlineKeyboardButton::make(
                     "{$status} {$project->name}",
-                    callback_data: "up_toggle:{$project->id}"
+                    callback_data: "up_toggle:{$this->projectMenuToken}:{$project->id}:".($hasAccess ? '0' : '1')
                 )
             );
         }
         $keyboard->addRow(InlineKeyboardButton::make(__('bot.adm_back_to_user_btn', [], $lang), callback_data: "pool_edit:{$user->id}"));
         $keyboard->addRow(InlineKeyboardButton::make(__('bot.adm_home_main_btn', [], $lang), callback_data: 'adm:back_home'));
 
-        $bot->sendMessage(
+        $this->sendConversationMessage(
+            $bot,
             __('bot.adm_user_proj_header', ['name' => htmlspecialchars($user->full_name)], $lang),
             parse_mode: 'HTML',
             reply_markup: $keyboard
@@ -377,6 +492,10 @@ class AdminPanel extends Conversation
 
     public function handleUserProjectToggle(Nutgram $bot)
     {
+        if (! $this->authorize($bot, false)) {
+            return;
+        }
+
         $lang = BotLang::getLang($bot);
 
         if (! $bot->isCallbackQuery()) {
@@ -385,14 +504,14 @@ class AdminPanel extends Conversation
         $data = $bot->callbackQuery()->data;
 
         if ($data === 'adm:back_home') {
-            $bot->answerCallbackQuery();
+            $this->acknowledgeCallback($bot);
             $this->start($bot);
 
             return;
         }
 
         if (str_starts_with($data, 'pool_edit:')) {
-            $bot->answerCallbackQuery();
+            $this->acknowledgeCallback($bot);
             $this->handlePoolEdit($bot);
 
             return;
@@ -402,7 +521,16 @@ class AdminPanel extends Conversation
             return;
         }
 
-        $projectId = (int) explode(':', $data)[1];
+        $parts = explode(':', $data);
+        if (count($parts) !== 4 || $this->projectMenuToken === null
+            || $this->projectMenuUserId !== $this->editingUserId
+            || ! hash_equals($this->projectMenuToken, $parts[1])
+            || ! ctype_digit($parts[2]) || ! in_array($parts[3], ['0', '1'], true)) {
+            $this->acknowledgeCallback($bot, text: __('bot.cb_creation_button_expired', [], $lang), show_alert: true);
+
+            return;
+        }
+        $projectId = (int) $parts[2];
         $user = User::find($this->editingUserId);
 
         if ($user) {
@@ -411,18 +539,18 @@ class AdminPanel extends Conversation
                 return;
             }
             try {
-                app(\App\Services\UserAdministration::class)->toggleProject($actor, $user->id, $projectId);
+                app(\App\Services\UserAdministration::class)->toggleProject($actor, $user->id, $projectId, $parts[3] === '1');
             } catch (\Illuminate\Validation\ValidationException $e) {
-                $bot->answerCallbackQuery();
-                $bot->sendMessage(implode("\n", \Illuminate\Support\Arr::flatten($e->errors())));
+                $this->acknowledgeCallback($bot);
+                $this->sendConversationMessage($bot, implode("\n", \Illuminate\Support\Arr::flatten($e->errors())));
 
                 return;
-            } catch (\Throwable) {
-                $bot->answerCallbackQuery(text: __('bot.adm_role_restricted', [], $lang), show_alert: true);
+            } catch (\Throwable $error) {
+                $this->acknowledgeCallback($bot, text: app(\App\Services\TelegramOperationErrors::class)->message($error, 'bot.adm_role_restricted', $lang, 'user.project'), show_alert: true);
 
                 return;
             }
-            $bot->answerCallbackQuery(text: __('bot.adm_access_toggled', [], $lang));
+            $this->acknowledgeCallback($bot, text: __('bot.adm_access_toggled', [], $lang));
             $this->manageUserProjects($bot);
         }
     }
@@ -432,113 +560,60 @@ class AdminPanel extends Conversation
     protected function showStats(Nutgram $bot)
     {
         $lang = BotLang::getLang($bot);
+        $admin = User::where('telegram_id', $bot->userId())->firstOrFail();
 
-        $totalRequests = ApprovalRequest::count();
-        $approvedRequests = ApprovalRequest::where('status', 'approved')->count();
-        $rejectedRequests = ApprovalRequest::where('status', 'rejected')->count();
-        $pendingRequests = ApprovalRequest::where('status', 'pending_approval')->count();
-        $supplyRequests = ApprovalRequest::where('status', 'pending_supply')->count();
-
-        $currencies = ApprovalRequest::where('status', 'approved')
-            ->whereNotNull('currency')
-            ->selectRaw('currency, SUM(total_price) as total')
-            ->groupBy('currency')
-            ->pluck('total', 'currency');
+        // Status counts, money and "needs attention" come from DashboardMetrics —
+        // the same calculation as the website dashboard, so the numbers match.
+        $metrics = app(\App\Services\DashboardMetrics::class)->forUser($admin);
 
         $totalUsers = User::count();
-        $approverCount = User::whereHas('roleRelation', fn ($q) => $q->whereIn('name', ['admin', 'approver', 'supplier', 'superadmin']))->count();
-
-        $monthApproved = ApprovalRequest::where('status', 'approved')
-            ->whereMonth('created_at', now()->month)
-            ->whereYear('created_at', now()->year)
-            ->count();
-        $monthTotal = ApprovalRequest::whereMonth('created_at', now()->month)
-            ->whereYear('created_at', now()->year)
-            ->count();
+        $approverCount = User::whereHas('roleRelation', fn ($q) => $q->whereIn('name', \App\Services\ApprovalParticipantPolicy::ROLES))->count();
 
         $msg = __('bot.adm_stats_header', [], $lang)."\n\n";
         $msg .= __('bot.adm_users_count', ['total' => $totalUsers, 'approvers' => $approverCount], $lang)."\n\n";
-        $msg .= __('bot.adm_requests_header', [], $lang)."\n";
-        $msg .= __('bot.adm_stat_total', ['count' => $totalRequests], $lang)."\n";
-        $msg .= __('bot.adm_stat_approved', ['count' => $approvedRequests], $lang)."\n";
-        $msg .= __('bot.adm_stat_rejected', ['count' => $rejectedRequests], $lang)."\n";
-        $msg .= __('bot.adm_stat_pending', ['count' => $pendingRequests], $lang)."\n";
-        $msg .= __('bot.adm_stat_supply', ['count' => $supplyRequests], $lang)."\n\n";
+        $msg .= e(app(\App\Services\TelegramStatistics::class)->report($admin, []))."\n";
 
-        if ($currencies->isNotEmpty()) {
-            $msg .= __('bot.adm_approved_sums', [], $lang)."\n";
-            foreach ($currencies as $currency => $sum) {
-                $msg .= "   • {$currency}: ".number_format($sum, 2, '.', ' ')."\n";
-            }
-            $msg .= "\n";
-        }
-
-        $msg .= __('bot.adm_month_stats', ['approved' => $monthApproved, 'total' => $monthTotal], $lang)."\n";
-
-        // Red Flags
-        $redFlags = \App\Models\RequestApproval::with(['approver', 'approvalRequest.project', 'approvalRequest.applicant'])
-            ->where('status', 'pending')
-            ->where('notified_at', '<', now()->subHours(24))
-            ->get();
-
-        $supplyFlags = ApprovalRequest::where('status', 'pending_supply')
-            ->where('updated_at', '<', now()->subHours(24))
-            ->get();
-
-        $paymentFlags = ApprovalRequest::where('status', 'approved')
-            ->where('updated_at', '<', now()->subHours(48))
-            ->whereHas('tranches', function ($q) {
-                $q->where('status', 'pending');
-            })
-            ->get();
-
-        if ($redFlags->isNotEmpty() || $supplyFlags->isNotEmpty() || $paymentFlags->isNotEmpty()) {
+        $attention = array_filter([
+            'stuck-approval' => [$metrics['attention']['stuckApproval'], 'bot.adm_attention_stuck'],
+            'overdue-supply' => [$metrics['attention']['overdueSupply'], 'bot.adm_attention_supply'],
+            'overdue-payment' => [$metrics['attention']['overduePayment'], 'bot.adm_attention_payment'],
+        ], fn ($row) => $row[0] > 0);
+        if ($attention) {
             $msg .= "\n".__('bot.adm_red_flags', [], $lang)."\n";
-
-            foreach ($redFlags as $rf) {
-                $approverName = $rf->approver ? ($rf->approver->full_name ?? __('bot.adm_unknown', [], $lang)) : __('bot.adm_unknown', [], $lang);
-                $projectName = $rf->approvalRequest->project->name ?? 'N/A';
-                $hours = now()->diffInHours($rf->notified_at);
-                $msg .= "   • #{$rf->approval_request_id} ({$projectName}) — <b>{$approverName}</b>\n";
-                $msg .= __('bot.adm_approval_delay', ['hours' => $hours], $lang)."\n";
-            }
-
-            foreach ($supplyFlags as $sf) {
-                $projectName = $sf->project->name ?? 'N/A';
-                $hours = now()->diffInHours($sf->updated_at);
-                $msg .= "   • #{$sf->id} ({$projectName}) — <b>".__('bot.adm_supply_flags_label', [], $lang)."</b>\n";
-                $msg .= __('bot.adm_supply_delay', ['hours' => $hours], $lang)."\n";
-            }
-
-            foreach ($paymentFlags as $pf) {
-                $projectName = $pf->project->name ?? 'N/A';
-                $hours = now()->diffInHours($pf->updated_at);
-                $msg .= "   • #{$pf->id} ({$projectName}) — <b>".__('bot.adm_payment_flags_label', [], $lang)."</b>\n";
-                $msg .= __('bot.adm_payment_delay', ['hours' => $hours], $lang)."\n";
+            foreach ($attention as $filter => [$count, $label]) {
+                $msg .= '   • '.__($label, ['count' => $count], $lang)."\n";
+                $msg .= '     '.e(route('requests', ['attention' => $filter]))."\n";
             }
         }
 
+        // Approved = approved or already paid, as on the website.
+        $approvedStatuses = RequestStatus::FINANCIAL;
         $projects = Project::withCount(['approvalRequests as total_count'])
-            ->withCount(['approvalRequests as approved_count' => function ($q) {
-                $q->where('status', 'approved');
+            ->withCount(['approvalRequests as approved_count' => function ($q) use ($approvedStatuses) {
+                $q->whereIn('status', $approvedStatuses);
             }])
             ->get();
+        $projectSums = ApprovalRequest::whereIn('status', $approvedStatuses)->whereNotNull('currency')
+            ->selectRaw('project_id, currency, SUM(total_price) as total')
+            ->groupBy('project_id', 'currency')->orderBy('currency')->get()->groupBy('project_id');
 
         if ($projects->isNotEmpty()) {
             $msg .= "\n".__('bot.adm_by_projects', [], $lang)."\n";
             foreach ($projects as $project) {
-                $projectSum = ApprovalRequest::where('project_id', $project->id)
-                    ->where('status', 'approved')
-                    ->sum('total_price');
-                $msg .= "   • {$project->name}: {$project->approved_count}/{$project->total_count}";
-                if ($projectSum > 0) {
-                    $msg .= ' | '.number_format($projectSum, 2, '.', ' ');
+                $projectSum = $projectSums->get($project->id, collect())
+                    ->filter(fn ($row) => (float) $row->getAttribute('total') > 0)
+                    ->map(fn ($row) => \App\Support\TelegramFormat::amount($row->getAttribute('total')).' '.e($row->currency))
+                    ->implode('; ');
+                $safeProjectName = e($project->name);
+                $msg .= "   • {$safeProjectName}: {$project->getAttribute('approved_count')}/{$project->getAttribute('total_count')}";
+                if ($projectSum !== '') {
+                    $msg .= ' | '.$projectSum;
                 }
                 $msg .= "\n";
             }
         }
 
-        $bot->sendMessage($msg, parse_mode: 'HTML');
+        $this->sendReportPages($bot, $msg);
         $this->sendMenu($bot);
         $this->end();
     }
@@ -555,42 +630,42 @@ class AdminPanel extends Conversation
             ->get();
 
         if ($requests->isEmpty()) {
-            $bot->sendMessage(__('bot.adm_no_requests', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.adm_no_requests', [], $lang));
             $this->start($bot);
 
             return;
         }
 
         $statusLabels = [
-            'approval_paused' => __('notifications.approval_paused', [], $lang),
-            'draft' => '📝',
-            'pending_approval' => '⏳',
-            'pending_supply' => '📦',
-            'approved' => '✅',
-            'rejected' => '❌',
+            RequestStatus::APPROVAL_PAUSED => __('notifications.approval_paused', [], $lang),
+            RequestStatus::DRAFT => '📝',
+            RequestStatus::PENDING_APPROVAL => '⏳',
+            RequestStatus::PENDING_SUPPLY => '📦',
+            RequestStatus::APPROVED => '✅',
+            RequestStatus::REJECTED => '❌',
         ];
 
         $msg = __('bot.adm_last_requests', ['count' => $requests->count()], $lang)."\n\n";
 
         foreach ($requests as $req) {
             $status = $statusLabels[$req->status] ?? '❓';
-            $projectName = $req->project?->name ?? 'N/A';
+            $projectName = e($req->project->name ?? 'N/A');
             $applicantName = $req->applicant
                 ? ($req->applicant->full_name ?? __('bot.adm_unknown', [], $lang))
                 : __('bot.adm_unknown', [], $lang);
             $amount = $req->total_price
-                ? number_format($req->total_price, 2, '.', ' ').' '.$req->currency
+                ? \App\Support\TelegramFormat::money($req->total_price, $req->currency)
                 : '—';
 
             $isDelayed = false;
-            if ($req->status === 'pending_approval') {
+            if ($req->status === RequestStatus::PENDING_APPROVAL) {
                 $pendingLevel = $req->approvals()->where('status', 'pending')->first();
                 if ($pendingLevel && $pendingLevel->notified_at && $pendingLevel->notified_at < now()->subHours(24)) {
                     $isDelayed = true;
                 }
-            } elseif ($req->status === 'pending_supply' && $req->updated_at < now()->subHours(24)) {
+            } elseif ($req->status === RequestStatus::PENDING_SUPPLY && $req->updated_at < now()->subHours(24)) {
                 $isDelayed = true;
-            } elseif ($req->status === 'approved' && $req->updated_at < now()->subHours(48)) {
+            } elseif ($req->status === RequestStatus::APPROVED && $req->updated_at < now()->subHours(48)) {
                 $hasUnpaid = $req->tranches()->where('status', 'pending')->exists();
                 if ($hasUnpaid) {
                     $isDelayed = true;
@@ -600,11 +675,11 @@ class AdminPanel extends Conversation
             $delayIcon = $isDelayed ? '🚩 ' : '';
 
             $msg .= "{$status} {$delayIcon}<b>#{$req->id}</b> | {$projectName}\n";
-            $msg .= "   📌 {$req->name} | 👤 {$applicantName}\n";
+            $msg .= '   📌 '.e($req->name).' | 👤 '.e($applicantName)."\n";
             $msg .= "   💰 {$amount} | 📅 {$req->created_at->format('d.m.Y')}\n\n";
         }
 
-        $bot->sendMessage($msg, parse_mode: 'HTML');
+        $this->sendReportPages($bot, $msg);
         $this->sendMenu($bot);
         $this->end();
     }
@@ -615,14 +690,13 @@ class AdminPanel extends Conversation
     {
         $lang = BotLang::getLang($bot);
 
-        $recentActions = \App\Models\RequestApproval::with(['approver', 'approvalRequest'])
-            ->whereNotNull('action_date')
-            ->orderByDesc('action_date')
-            ->limit(15)
-            ->get();
+        // Same journal as the website's «Журнал решений», including decisions of
+        // earlier versions and deleted requests.
+        $recentActions = collect(app(\App\Services\ApprovalDecisionHistory::class)
+            ->paginate(new \Illuminate\Http\Request)->items())->take(15);
 
         if ($recentActions->isEmpty()) {
-            $bot->sendMessage(__('bot.adm_no_logs', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.adm_no_logs', [], $lang));
             $this->start($bot);
 
             return;
@@ -631,24 +705,28 @@ class AdminPanel extends Conversation
         $msg = __('bot.adm_logs_header', [], $lang)."\n\n";
 
         foreach ($recentActions as $action) {
-            $approverName = $action->approver
-                ? ($action->approver->full_name ?? __('bot.adm_unknown', [], $lang))
-                : __('bot.adm_unknown', [], $lang);
-            $statusIcon = $action->status === 'approved' ? '✅' : '❌';
-            $requestId = $action->approval_request_id;
-            $date = \Carbon\Carbon::parse($action->action_date)->format('d.m.Y H:i');
+            $approverName = e($action['approver']['full_name'] ?? __('bot.adm_unknown', [], $lang));
+            $statusIcon = $action['status'] === 'approved' ? '✅' : '❌';
+            $requestId = $action['request']['id'] ?? '—';
 
-            $msg .= "{$statusIcon} <b>#{$requestId}</b> | {$approverName} | Lv.{$action->level}\n";
-            $msg .= "   📅 {$date}";
-            if ($action->comment) {
-                $msg .= " | 💬 {$action->comment}";
+            $msg .= "{$statusIcon} <b>#{$requestId}</b> | {$approverName} | Lv.{$action['level']}\n";
+            $msg .= '   📅 '.($action['action_date'] ?? '—');
+            if ($action['comment']) {
+                $msg .= ' | 💬 '.e($action['comment']);
             }
             $msg .= "\n\n";
         }
 
-        $bot->sendMessage($msg, parse_mode: 'HTML');
+        $this->sendReportPages($bot, $msg);
         $this->sendMenu($bot);
         $this->end();
+    }
+
+    private function sendReportPages(Nutgram $bot, string $html): void
+    {
+        foreach (app(\App\Services\TelegramHtmlMessage::class)->pages($html) as $page) {
+            $this->sendConversationMessage($bot, $page, parse_mode: 'HTML');
+        }
     }
 
     // ── Projects Management ──────────────────────────────────────────
@@ -671,12 +749,16 @@ class AdminPanel extends Conversation
         $keyboard->addRow(InlineKeyboardButton::make(__('bot.adm_add_proj_btn', [], $lang), callback_data: 'proj_del:add'));
         $keyboard->addRow(InlineKeyboardButton::make(__('bot.adm_back_btn', [], $lang), callback_data: 'proj_del:back'));
 
-        $bot->sendMessage(__('bot.adm_proj_header', [], $lang), parse_mode: 'HTML', reply_markup: $keyboard);
+        $this->sendConversationMessage($bot, __('bot.adm_proj_header', [], $lang), parse_mode: 'HTML', reply_markup: $keyboard);
         $this->next('handleProjectAction');
     }
 
     public function handleProjectAction(Nutgram $bot)
     {
+        if (! $this->authorize($bot, false)) {
+            return;
+        }
+
         $lang = BotLang::getLang($bot);
 
         if (! $bot->isCallbackQuery()) {
@@ -689,7 +771,7 @@ class AdminPanel extends Conversation
         }
 
         $value = explode(':', $data)[1];
-        $bot->answerCallbackQuery();
+        $this->acknowledgeCallback($bot);
 
         if ($value === 'back') {
             $this->start($bot);
@@ -698,7 +780,7 @@ class AdminPanel extends Conversation
         }
 
         if ($value === 'add') {
-            $bot->sendMessage(__('bot.adm_add_proj_prompt', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.adm_add_proj_prompt', [], $lang));
             $this->next('handleAddProject');
 
             return;
@@ -707,7 +789,7 @@ class AdminPanel extends Conversation
         $projectId = (int) $value;
         $project = Project::find($projectId);
         if (! $project) {
-            $bot->sendMessage(__('bot.adm_proj_not_found', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.adm_proj_not_found', [], $lang));
             $this->manageProjects($bot);
 
             return;
@@ -720,8 +802,9 @@ class AdminPanel extends Conversation
                 InlineKeyboardButton::make(__('bot.adm_back_btn', [], $lang), callback_data: 'proj_confirm_del:back')
             );
 
-        $bot->sendMessage(
-            __('bot.adm_proj_card', ['name' => $project->name, 'count' => $count], $lang),
+        $this->sendConversationMessage(
+            $bot,
+            __('bot.adm_proj_card', ['name' => e($project->name), 'count' => $count], $lang),
             parse_mode: 'HTML',
             reply_markup: $keyboard
         );
@@ -730,6 +813,10 @@ class AdminPanel extends Conversation
 
     public function handleConfirmDelete(Nutgram $bot)
     {
+        if (! $this->authorize($bot, false)) {
+            return;
+        }
+
         $lang = BotLang::getLang($bot);
 
         if (! $bot->isCallbackQuery()) {
@@ -742,7 +829,7 @@ class AdminPanel extends Conversation
         }
 
         $value = explode(':', $data)[1];
-        $bot->answerCallbackQuery();
+        $this->acknowledgeCallback($bot);
 
         if ($value === 'back') {
             $this->manageProjects($bot);
@@ -754,13 +841,14 @@ class AdminPanel extends Conversation
         if ($project) {
             $name = $project->name;
             try {
-                app(\App\Services\DirectoryDeletion::class)->project($project->id);
-            } catch (\Illuminate\Validation\ValidationException $e) {
-                $bot->sendMessage(implode("\n", \Illuminate\Support\Arr::flatten($e->errors())));
+                $actor = User::where('telegram_id', $bot->userId())->firstOrFail();
+                $deleted = app(\App\Services\DirectoryDeletion::class)->project($project->id, $actor);
+            } catch (\Throwable $error) {
+                $this->sendConversationMessage($bot, app(\App\Services\TelegramOperationErrors::class)->message($error, 'bot.adm_no_access', $lang, 'project.delete'));
 
                 return;
             }
-            $bot->sendMessage(__('bot.adm_proj_deleted', ['name' => $name], $lang), parse_mode: 'HTML');
+            $this->sendConversationMessage($bot, __('bot.'.($deleted ? 'adm_proj_deleted' : 'adm_proj_archived'), ['name' => e($name)], $lang), parse_mode: 'HTML');
         }
 
         $this->manageProjects($bot);
@@ -777,19 +865,23 @@ class AdminPanel extends Conversation
         foreach ($suppliers as $sup) {
             $label = "🏢 {$sup->name}";
             if ($sup->inn) {
-                $label .= " (ИНН: {$sup->inn})";
+                $label .= __('bot.adm_supplier_inn', ['inn' => $sup->inn], $lang);
             }
             $keyboard->addRow(InlineKeyboardButton::make($label, callback_data: "sup_del:{$sup->id}"));
         }
         $keyboard->addRow(InlineKeyboardButton::make(__('bot.adm_add_sup_btn', [], $lang), callback_data: 'sup_del:add'));
         $keyboard->addRow(InlineKeyboardButton::make(__('bot.adm_back_btn', [], $lang), callback_data: 'sup_del:back'));
 
-        $bot->sendMessage(__('bot.adm_sup_header', [], $lang), parse_mode: 'HTML', reply_markup: $keyboard);
+        $this->sendConversationMessage($bot, __('bot.adm_sup_header', [], $lang), parse_mode: 'HTML', reply_markup: $keyboard);
         $this->next('handleSupplierAction');
     }
 
     public function handleSupplierAction(Nutgram $bot)
     {
+        if (! $this->authorize($bot, true)) {
+            return;
+        }
+
         $lang = BotLang::getLang($bot);
 
         if (! $bot->isCallbackQuery()) {
@@ -797,21 +889,22 @@ class AdminPanel extends Conversation
         }
 
         $data = $bot->callbackQuery()->data;
-        if (! str_starts_with($data, 'sup_del:')) {
+        if (! str_starts_with($data, 'sup_del:') && ! str_starts_with($data, 'sup_confirm:')) {
             return;
         }
 
         $value = explode(':', $data)[1];
-        $bot->answerCallbackQuery();
+        $this->acknowledgeCallback($bot);
 
         if ($value === 'back') {
+            $this->pendingSupplierDeletionId = null;
             $this->start($bot);
 
             return;
         }
 
         if ($value === 'add') {
-            $bot->sendMessage(__('bot.adm_add_sup_prompt', [], $lang), parse_mode: 'HTML');
+            $this->sendConversationMessage($bot, __('bot.adm_add_sup_prompt', [], $lang), parse_mode: 'HTML');
             $this->next('handleAddSupplier');
 
             return;
@@ -821,8 +914,25 @@ class AdminPanel extends Conversation
         $sup = Supplier::find($supId);
         if ($sup) {
             $name = $sup->name;
-            $sup->delete();
-            $bot->sendMessage(__('bot.adm_sup_deleted', ['name' => $name], $lang), parse_mode: 'HTML');
+            if (! str_starts_with($data, 'sup_confirm:')) {
+                $this->pendingSupplierDeletionId = $supId;
+                $this->sendConversationMessage($bot, __('bot.supplier_delete_confirm', ['name' => htmlspecialchars($name)], $lang), parse_mode: 'HTML',
+                    reply_markup: InlineKeyboardMarkup::make()->addRow(
+                        InlineKeyboardButton::make(__('bot.supplier_delete_action', [], $lang), callback_data: 'sup_confirm:'.$supId),
+                        InlineKeyboardButton::make(__('bot.cancel_btn', [], $lang), callback_data: 'sup_del:back')));
+
+                return;
+            }
+            if ($this->pendingSupplierDeletionId !== $supId) {
+                return;
+            }
+            try {
+                app(\App\Services\DirectoryDeletion::class)->supplier($supId, User::where('telegram_id', $bot->userId())->firstOrFail());
+                $this->pendingSupplierDeletionId = null;
+                $this->sendConversationMessage($bot, __('bot.adm_sup_deleted', ['name' => htmlspecialchars($name)], $lang), parse_mode: 'HTML');
+            } catch (\Throwable $error) {
+                $this->sendConversationMessage($bot, app(\App\Services\TelegramOperationErrors::class)->message($error, 'bot.operation_access_changed', $lang, 'supplier.delete'));
+            }
         }
 
         $this->manageSuppliers($bot);
@@ -830,11 +940,15 @@ class AdminPanel extends Conversation
 
     public function handleAddSupplier(Nutgram $bot)
     {
+        if (! $this->authorize($bot, true)) {
+            return;
+        }
+
         $lang = BotLang::getLang($bot);
-        $text = trim($bot->message()?->text ?? '');
+        $text = trim($bot->message()->text ?? '');
 
         if (! $text) {
-            $bot->sendMessage(__('bot.adm_sup_enter_name', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.adm_sup_enter_name', [], $lang));
 
             return;
         }
@@ -844,43 +958,78 @@ class AdminPanel extends Conversation
         $inn = isset($parts[1]) ? trim($parts[1]) : null;
 
         if (strlen($name) < 2) {
-            $bot->sendMessage(__('bot.adm_sup_too_short', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.adm_sup_too_short', [], $lang));
 
             return;
         }
 
-        Supplier::updateOrCreate(['name' => $name], ['inn' => $inn]);
-        $bot->sendMessage(__('bot.adm_sup_saved', ['name' => $name], $lang), parse_mode: 'HTML');
+        if ($error = \App\Support\SupplierRules::error(compact('name', 'inn'))) {
+            $this->sendConversationMessage($bot, $error);
+
+            return;
+        }
+        try {
+            app(\App\Services\SupplierDirectory::class)->resolve(['name' => $name] + ($inn !== null && $inn !== '' ? ['inn' => $inn] : []));
+        } catch (\Illuminate\Validation\ValidationException) {
+            $this->sendConversationMessage($bot, __('bot.supplier_identity_conflict', [], $lang));
+
+            return;
+        }
+        $this->sendConversationMessage($bot, __('bot.adm_sup_saved', ['name' => e($name)], $lang), parse_mode: 'HTML');
         $this->manageSuppliers($bot);
     }
 
     public function handleAddProject(Nutgram $bot)
     {
+        if (! $this->authorize($bot, false)) {
+            return;
+        }
+
         $lang = BotLang::getLang($bot);
 
         if (! $bot->message()?->text) {
-            $bot->sendMessage(__('bot.adm_enter_proj_name', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.adm_enter_proj_name', [], $lang));
 
             return;
         }
 
         $name = trim($bot->message()->text);
         if (strlen($name) < 2) {
-            $bot->sendMessage(__('bot.adm_proj_too_short', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.adm_proj_too_short', [], $lang));
 
             return;
         }
 
-        $existing = Project::where('name', $name)->first();
-        if ($existing) {
-            $bot->sendMessage(__('bot.adm_proj_exists', ['name' => $name], $lang), parse_mode: 'HTML');
+        $actor = User::where('telegram_id', $bot->userId())->firstOrFail();
+        $created = \Illuminate\Support\Facades\DB::transaction(function () use ($actor, $name) {
+            app(\App\Services\UserAdministration::class)->lockAuthorizedAdministrator($actor);
+            if (Project::nameIsTaken($name)) {
+                return false;
+            }
+            Project::create(['name' => $name]);
+
+            return true;
+        });
+        if (! $created) {
+            $this->sendConversationMessage($bot, __('bot.adm_proj_exists', ['name' => e($name)], $lang), parse_mode: 'HTML');
             $this->manageProjects($bot);
 
             return;
         }
 
-        Project::create(['name' => $name]);
-        $bot->sendMessage(__('bot.adm_proj_created', ['name' => $name], $lang), parse_mode: 'HTML');
+        $this->sendConversationMessage($bot, __('bot.adm_proj_created', ['name' => e($name)], $lang), parse_mode: 'HTML');
         $this->manageProjects($bot);
+    }
+
+    private function authorize(Nutgram $bot, bool $allowSupplier = false): bool
+    {
+        $actor = User::where('telegram_id', $bot->userId())->first();
+        if ($actor?->isApproved() && ($actor->isAdmin() || ($allowSupplier && $actor->role === 'supplier'))) {
+            return true;
+        }
+        $this->sendConversationMessage($bot, __('bot.adm_no_access', [], $actor->lang ?? 'ru'));
+        $this->end();
+
+        return false;
     }
 }

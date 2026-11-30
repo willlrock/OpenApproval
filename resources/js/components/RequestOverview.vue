@@ -7,7 +7,12 @@ import {
 } from 'lucide-vue-next';
 import { computed } from 'vue';
 import MoneyAmount from '@/components/patterns/MoneyAmount.vue';
-import { requestStatusLabels, requestTypeLabels } from '@/lib/requestLabels';
+import {
+    RequestStatus,
+    isFinancialRequestStatus,
+    requestStatusLabels,
+    requestTypeLabels,
+} from '@/lib/requestLabels';
 import { formatMoney } from '@/lib/requestPresentation';
 
 type Stage = 'approval' | 'supply' | 'finance';
@@ -34,13 +39,13 @@ const typeLabel = computed(
 
 const status = computed(() => {
     if (props.stage === 'finance') {
-        if (props.status === 'paid')
+        if (props.status === RequestStatus.PAID)
             return {
                 label: 'Оплачена',
                 hint: 'Все платежи по заявке проведены.',
                 tone: 'success',
             };
-        if (props.status === 'approved')
+        if (props.status === RequestStatus.APPROVED)
             return {
                 label: requestStatusLabels.approved,
                 hint: 'Проверьте и отметьте платежи в графике ниже.',
@@ -118,7 +123,7 @@ const toneClasses: Record<string, string> = {
 const executionSummary = computed(() => {
     if (
         props.type === 'management_document' ||
-        !['approved', 'paid'].includes(props.status) ||
+        !isFinancialRequestStatus(props.status) ||
         !props.amount
     )
         return null;
@@ -206,7 +211,7 @@ const executionSummary = computed(() => {
                 >
             </div>
             <details class="mt-3 text-sm text-muted-foreground sm:hidden">
-                <summary class="cursor-pointer py-2 font-medium">
+                <summary class="min-h-11 cursor-pointer py-3 font-medium">
                     Описание и участники
                 </summary>
                 <p v-if="description" class="mt-2 whitespace-pre-line">
@@ -240,7 +245,14 @@ const executionSummary = computed(() => {
                 <ArrowRight class="mt-0.5 size-4 shrink-0" aria-hidden="true" />
                 <div>
                     <p class="text-sm font-semibold">{{ status.label }}</p>
-                    <p class="mt-0.5 text-xs opacity-80">{{ status.hint }}</p>
+                    <p class="mt-0.5 text-xs">{{ status.hint }}</p>
+                    <!-- Specifics of the status, e.g. who left a paused route. -->
+                    <div
+                        v-if="$slots['status-details']"
+                        class="mt-2 space-y-1 text-sm"
+                    >
+                        <slot name="status-details" />
+                    </div>
                     <p v-if="executionSummary" class="mt-2 text-sm font-medium">
                         {{ executionSummary }}
                     </p>

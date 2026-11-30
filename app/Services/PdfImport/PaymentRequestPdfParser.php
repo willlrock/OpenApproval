@@ -69,7 +69,7 @@ class PaymentRequestPdfParser
     {
         if ($documentNumber) {
             $quotedNumber = preg_quote($documentNumber, '/');
-            if (preg_match('/' . $quotedNumber . '.{0,80}?(\d{2}\.\d{2}\.\d{4})/u', $text, $match)) {
+            if (preg_match('/'.$quotedNumber.'.{0,80}?(\d{2}\.\d{2}\.\d{4})/u', $text, $match)) {
                 return $match[1];
             }
         }
@@ -85,21 +85,21 @@ class PaymentRequestPdfParser
     {
         preg_match_all('/(?:ИНН|INN)\s*:?\s*(\d{9,14})/iu', $text, $matches);
 
-        return $this->uniqueValues($matches[1] ?? []);
+        return $this->uniqueValues($matches[1]);
     }
 
     private function extractBankAccounts(string $text): array
     {
         preg_match_all('/Р\/С\s*:?\s*(\d{10,30})/iu', $text, $matches);
 
-        return $this->uniqueValues($matches[1] ?? []);
+        return $this->uniqueValues($matches[1]);
     }
 
     private function extractMfos(string $text): array
     {
         preg_match_all('/МФО\s*:?\s*(\d{3,10})/iu', $text, $matches);
 
-        return $this->uniqueValues($matches[1] ?? []);
+        return $this->uniqueValues($matches[1]);
     }
 
     private function extractParties(string $text, array $inns, array $bankAccounts, array $mfos): array
@@ -141,7 +141,7 @@ class PaymentRequestPdfParser
         preg_match_all('/Наименование:\s*(.+)$/imu', $text, $matches);
         $names = [];
 
-        foreach ($matches[1] ?? [] as $line) {
+        foreach ($matches[1] as $line) {
             foreach (preg_split('/\s+Наименование:\s*/u', $line) ?: [] as $name) {
                 $name = preg_split('/\s+(?:Адрес|Телефон|Факс|ИНН|ОКЭД|Р\/С|Банк|МФО):/u', $name)[0] ?? $name;
                 $name = $this->cleanName($name);
@@ -174,8 +174,8 @@ class PaymentRequestPdfParser
 
             $segment = mb_substr($text, $pos + mb_strlen($marker), 300);
             $patterns = [
-                '/\(\s*(\d[\d\s]*(?:[,.]\d{2}))\s*\)/u',
                 '/^\s*(?:[:\-–—]\s*)?(\d[\d\s]*(?:[,.]\d{2}))\b/u',
+                '/\(\s*(\d[\d\s]*(?:[,.]\d{2}))\s*\)/u',
                 '/\b(\d[\d\s]*(?:[,.]\d{2}))\b/u',
             ];
 

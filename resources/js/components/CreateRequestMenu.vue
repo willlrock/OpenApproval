@@ -1,7 +1,6 @@
 <script setup lang="ts">
-import { Link, router } from '@inertiajs/vue3';
-import { Plus, ChevronDown, Receipt, Package, FileText } from 'lucide-vue-next';
-import { ref } from 'vue';
+import { Link } from '@inertiajs/vue3';
+import { Plus, ChevronDown } from 'lucide-vue-next';
 import { Button } from '@/components/ui/button';
 import {
     DropdownMenu,
@@ -9,16 +8,9 @@ import {
     DropdownMenuContent,
     DropdownMenuItem,
 } from '@/components/ui/dropdown-menu';
-const pending = ref(false);
-function create(type: string) {
-    if (pending.value) return;
-    pending.value = true;
-    router.post(
-        '/request-drafts',
-        { type },
-        { onFinish: () => (pending.value = false) },
-    );
-}
+import { useCreateRequest } from '@/composables/useCreateRequest';
+
+const { options, pending, error, create } = useCreateRequest();
 </script>
 <template>
     <DropdownMenu>
@@ -28,35 +20,31 @@ function create(type: string) {
                 }}<ChevronDown class="size-4" /></Button
         ></DropdownMenuTrigger>
         <DropdownMenuContent align="end" class="w-72">
-            <DropdownMenuItem @select="create('approval')"
-                ><Receipt class="size-4" />
-                <div>
-                    <div>Расходная заявка</div>
-                    <div class="text-xs text-muted-foreground">
-                        Оплата товаров или услуг
-                    </div>
-                </div></DropdownMenuItem
-            >
-            <DropdownMenuItem @select="create('supply')"
-                ><Package class="size-4" />
-                <div>
-                    <div>Заявка на снабжение</div>
-                    <div class="text-xs text-muted-foreground">
-                        Закупка и поставка
-                    </div>
-                </div></DropdownMenuItem
-            >
-            <DropdownMenuItem as-child
-                ><Link href="/management-drafts/create"
-                    ><FileText class="size-4" />
+            <template v-for="option in options" :key="option.title">
+                <DropdownMenuItem v-if="option.href" as-child
+                    ><Link :href="option.href"
+                        ><component :is="option.icon" class="size-4" />
+                        <div>
+                            <div>{{ option.title }}</div>
+                            <div class="text-xs text-muted-foreground">
+                                {{ option.description }}
+                            </div>
+                        </div></Link
+                    ></DropdownMenuItem
+                >
+                <DropdownMenuItem v-else @select="create(option.draftType!)"
+                    ><component :is="option.icon" class="size-4" />
                     <div>
-                        <div>Приказ или постановление</div>
+                        <div>{{ option.title }}</div>
                         <div class="text-xs text-muted-foreground">
-                            Документ на подпись
+                            {{ option.description }}
                         </div>
-                    </div></Link
-                ></DropdownMenuItem
-            >
+                    </div></DropdownMenuItem
+                >
+            </template>
         </DropdownMenuContent>
     </DropdownMenu>
+    <p v-if="error" class="max-w-sm text-sm text-destructive" role="alert">
+        {{ error }}
+    </p>
 </template>

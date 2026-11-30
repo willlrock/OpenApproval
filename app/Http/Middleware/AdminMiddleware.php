@@ -12,11 +12,11 @@ class AdminMiddleware
     {
         $user = $request->user();
 
-        if (!$user) {
+        if (! $user) {
             return redirect()->route('login');
         }
 
-        abort_unless(in_array($user->role, ['admin', 'superadmin'], true), 403);
+        abort_unless($user->isAdmin(), 403);
 
         return $next($request);
     }

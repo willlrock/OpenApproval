@@ -60,12 +60,12 @@ test('broadcast preview snapshots only approved Telegram users', function () {
     makeUserWithRole('requester', ['account_status' => 'new']);
     makeUserWithRole('requester', ['telegram_id' => null]);
 
-    $draft = app(TelegramBroadcastService::class)->createDraft($admin, '  Новый канал https://t.me/+test_invitation <текст> & сообщение  ');
+    $draft = app(TelegramBroadcastService::class)->createDraft($admin, '  Новый канал https://example.invalid/channel-invite <текст> & сообщение  ');
     makeUserWithRole('requester');
 
     expect($draft->recipients)->toBe([$admin->telegram_id, $recipient->telegram_id])
         ->and($draft->status)->toBe('draft')
-        ->and($draft->text)->toBe('Новый канал https://t.me/+test_invitation <текст> & сообщение');
+        ->and($draft->text)->toBe('Новый канал https://example.invalid/channel-invite <текст> & сообщение');
 });
 
 test('only approved admins and superadmins can draft or launch a broadcast', function (string $role, string $status) {
@@ -132,8 +132,8 @@ test('empty and oversized notification texts cannot be broadcast', function (str
 test('conversation previews the text without launching a broadcast', function () {
     Queue::fake();
     $admin = makeUserWithRole('admin');
-    $bot = broadcastBot($admin->telegram_id, 'Hello <everyone> & https://t.me/+test_invitation');
-    $bot->shouldReceive('sendMessage')->once()->with(notificationHtml('Hello <everyone> & https://t.me/+test_invitation'), null, null, 'HTML')->andReturn(new Message);
+    $bot = broadcastBot($admin->telegram_id, 'Hello <everyone> & https://example.invalid/channel-invite');
+    $bot->shouldReceive('sendMessage')->once()->with(notificationHtml('Hello <everyone> & https://example.invalid/channel-invite'), null, null, 'HTML')->andReturn(new Message);
     $conversation = new BroadcastNotification;
     $conversation($bot);
     $conversation($bot);
@@ -217,6 +217,53 @@ test('blocked recipients do not stop delivery and the admin receives a report', 
         ->and($broadcast->fresh()->sent_count)->toBe(1)
         ->and($broadcast->fresh()->failed_count)->toBe(2)
         ->and($broadcast->fresh()->report_sent_at)->not->toBeNull();
+});
+
+test('broadcast stops with a reason when the sender loses access between deliveries', function (string $change) {
+    $first = makeUserWithRole('requester');
+    $second = makeUserWithRole('requester');
+    $broadcast = queuedBroadcast([$first->telegram_id, $second->telegram_id]);
+    $bot = Mockery::mock(Nutgram::class);
+    $bot->shouldReceive('sendMessage')->once()->with(notificationHtml($broadcast->text), $first->telegram_id, null, 'HTML')
+        ->andReturnUsing(function () use ($broadcast, $change) {
+            $sender = \App\Models\User::findOrFail($broadcast->created_by);
+            $sender->update($change === 'role'
+                ? ['role_id' => \App\Models\Role::where('name', 'requester')->value('id')]
+                : ['is_active' => false]);
+
+            return new Message;
+        });
+    $report = __('bot.adm_broadcast_access_revoked', ['sent' => 1, 'failed' => 0, 'remaining' => 1], 'ru');
+    $bot->shouldReceive('sendMessage')->once()->with(notificationHtml($report), $broadcast->admin_chat_id, null, 'HTML')
+        ->andReturn(new Message);
+
+    $job = new SendTelegramBroadcastJob($broadcast->id);
+    $job->handle($bot);
+    $job->handle($bot);
+
+    expect($broadcast->fresh()->status)->toBe('access_revoked')
+        ->and($broadcast->fresh()->cursor)->toBe(1)
+        ->and($broadcast->fresh()->sent_count)->toBe(1)
+        ->and($broadcast->fresh()->report_sent_at)->not->toBeNull();
+})->with(['role', 'deactivation']);
+
+test('restoring sender access does not restart a broadcast cancelled during revocation', function () {
+    $recipient = makeUserWithRole('requester');
+    $broadcast = queuedBroadcast([$recipient->telegram_id]);
+    $operator = makeUserWithRole('superadmin');
+    $activation = app(\App\Services\AccountActivation::class);
+    $activation->update($operator, $broadcast->created_by, false);
+    expect($broadcast->fresh()->status)->toBe('access_revoked');
+    $activation->update($operator, $broadcast->created_by, true);
+
+    $bot = Mockery::mock(Nutgram::class);
+    $report = __('bot.adm_broadcast_access_revoked', ['sent' => 0, 'failed' => 0, 'remaining' => 1], 'ru');
+    $bot->shouldReceive('sendMessage')->once()->with(notificationHtml($report), $broadcast->admin_chat_id, null, 'HTML')
+        ->andReturn(new Message);
+    (new SendTelegramBroadcastJob($broadcast->id))->handle($bot);
+
+    expect($broadcast->fresh()->status)->toBe('access_revoked')
+        ->and($broadcast->fresh()->cursor)->toBe(0);
 });
 
 test('Telegram flood control delays the same recipient without repeating earlier deliveries', function (bool $wrapped) {

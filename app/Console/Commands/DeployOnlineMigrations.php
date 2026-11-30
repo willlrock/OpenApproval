@@ -9,6 +9,8 @@ use RuntimeException;
 
 class DeployOnlineMigrations extends Command
 {
+    private const REQUEST_DATA_GUARD = '2026_11_16_000002_guard_request_data_invariants';
+
     protected $signature = 'deployment:migrate {--check : Validate pending migrations without executing them}';
 
     protected $description = 'Run only reviewed, checksum-pinned migrations compatible with the running release';
@@ -23,6 +25,16 @@ class DeployOnlineMigrations extends Command
             $files = $migrator->getMigrationFiles([database_path('migrations')]);
             $pending = array_diff_key($files, array_flip($migrator->getRepository()->getRan()));
             OnlineMigrationPolicy::check($pending, base_path('ops/online-migrations.json'));
+            if ($this->option('check') && isset($pending[self::REQUEST_DATA_GUARD])
+                && DB::connection()->getDriverName() === 'pgsql') {
+                // Load only this reviewed migration and run its read-only validation.
+                $guard = require $pending[self::REQUEST_DATA_GUARD];
+                DB::transaction(function () use ($guard): void {
+                    DB::statement("SET LOCAL statement_timeout = '60s'");
+                    $guard->assertExistingRows();
+                });
+                $this->info('Existing request data passes the pending PostgreSQL checks.');
+            }
             if ($this->option('check') || $pending === []) {
                 $this->info(count($pending).' reviewed migrations pending.');
 

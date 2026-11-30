@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { router } from '@inertiajs/vue3';
+import { router, useForm } from '@inertiajs/vue3';
 import {
     Plus,
     Pencil,
@@ -12,6 +12,7 @@ import {
 import { ref } from 'vue';
 import ActionButton from '@/components/patterns/ActionButton.vue';
 import AppPage from '@/components/patterns/AppPage.vue';
+import ContentState from '@/components/patterns/ContentState.vue';
 import FormDialog from '@/components/patterns/FormDialog.vue';
 import FormField from '@/components/patterns/FormField.vue';
 import PageHeader from '@/components/patterns/PageHeader.vue';
@@ -42,7 +43,12 @@ import {
 import { Switch } from '@/components/ui/switch';
 import AppLayout from '@/layouts/AppLayout.vue';
 import { formatCount } from '@/lib/formatCount';
-import type { BreadcrumbItem } from '@/types';
+import { departments as departmentsRoute } from '@/routes';
+import {
+    deleteMethod as departmentDeleteRoute,
+    update as departmentUpdateRoute,
+} from '@/routes/departments';
+import type { BreadcrumbItem, ProjectOption } from '@/types';
 
 interface Department {
     id: number;
@@ -53,168 +59,117 @@ interface Department {
     users_count: number;
 }
 
-interface ProjectOption {
-    id: number;
-    name: string;
-}
-
 const props = defineProps<{
     departments: Department[];
     projects: ProjectOption[];
 }>();
 
 const breadcrumbs: BreadcrumbItem[] = [
-    { title: 'Обзор', href: '/dashboard' },
-    { title: 'Департаменты', href: '/dashboard/departments' },
+    { title: 'Департаменты', href: departmentsRoute().url },
 ];
 
-// ── Form state ──
 const dialogOpen = ref(false);
 const isEditing = ref(false);
-const form = ref({
-    id: 0,
-    name: '',
-    project_id: '',
-    is_active: true,
-});
-const errors = ref<Record<string, string>>({});
-const processing = ref(false);
-const rowProcessing = ref<number | null>(null);
+const form = useForm({ id: 0, name: '', project_id: '', is_active: true });
+const deleting = ref<Department | null>(null);
+const deleteForm = useForm({});
+const pendingRow = ref<number | null>(null);
 const rowError = ref('');
-const deleteTarget = ref<Department | null>(null);
-const deleteDialogOpen = ref(false);
-const deleteErrors = ref<Record<string, string>>({});
-
-function confirmDelete(dept: Department) {
-    if (rowProcessing.value !== null) return;
-    deleteTarget.value = dept;
-    deleteErrors.value = {};
-    deleteDialogOpen.value = true;
-}
-
+const deleteOrigin = ref<number | null>(null);
 function restoreDeleteFocus(event: Event) {
     event.preventDefault();
     (
-        document.getElementById(`department-menu-${deleteTarget.value?.id}`) ??
+        document.getElementById(`department-menu-${deleteOrigin.value}`) ??
         document.getElementById('department-add')
     )?.focus();
 }
 
 function openCreate() {
-    if (processing.value) return;
+    if (form.processing) return;
     isEditing.value = false;
-    form.value = {
-        id: 0,
-        name: '',
-        project_id: props.projects.length ? String(props.projects[0].id) : '',
-        is_active: true,
-    };
-    errors.value = {};
+    form.defaults({ id: 0, name: '', project_id: '', is_active: true });
+    form.reset();
+    form.project_id = props.projects.length ? String(props.projects[0].id) : '';
+    form.clearErrors();
     dialogOpen.value = true;
 }
 
 function openEdit(dept: Department) {
-    if (processing.value) return;
+    if (form.processing) return;
     isEditing.value = true;
-    form.value = {
+    Object.assign(form, {
         id: dept.id,
         name: dept.name,
         project_id: dept.project_id ? String(dept.project_id) : '',
         is_active: Boolean(dept.is_active),
-    };
-    errors.value = {};
+    });
+    form.clearErrors();
     dialogOpen.value = true;
 }
 
 function submit() {
-    if (processing.value) return;
-    processing.value = true;
-    errors.value = {};
-    const payload = {
-        name: form.value.name,
-        project_id: Number(form.value.project_id),
-        is_active: form.value.is_active,
-    };
-
-    if (isEditing.value) {
-        router.put(`/dashboard/departments/${form.value.id}`, payload, {
-            preserveState: true,
+    if (form.processing) return;
+    form.clearErrors();
+    if (!form.name.trim())
+        form.setError('name', 'Укажите название департамента.');
+    if (!form.project_id) form.setError('project_id', 'Выберите проект.');
+    if (form.hasErrors) return;
+    form.transform((data) => ({
+        ...data,
+        name: data.name.trim(),
+        project_id: Number(data.project_id),
+    })).submit(
+        isEditing.value ? 'put' : 'post',
+        isEditing.value
+            ? departmentUpdateRoute(form.id).url
+            : departmentsRoute().url,
+        {
+            preserveScroll: true,
             onSuccess: () => {
                 dialogOpen.value = false;
             },
-            onError: (e) => {
-                processing.value = false;
-                errors.value = e;
-            },
-            onFinish: () => {
-                processing.value = false;
-            },
-        });
-    } else {
-        router.post('/dashboard/departments', payload, {
-            preserveState: true,
-            onSuccess: () => {
-                dialogOpen.value = false;
-            },
-            onError: (e) => {
-                processing.value = false;
-                errors.value = e;
-            },
-            onFinish: () => {
-                processing.value = false;
-            },
-        });
-    }
+        },
+    );
 }
 
+function confirmDelete(dept: Department) {
+    if (deleteForm.processing || pendingRow.value !== null) return;
+    deleteOrigin.value = dept.id;
+    deleteForm.clearErrors();
+    deleting.value = dept;
+}
 function deleteDept() {
-    if (
-        !deleteDialogOpen.value ||
-        !deleteTarget.value ||
-        rowProcessing.value !== null
-    )
-        return;
-    const id = deleteTarget.value.id;
-    rowProcessing.value = id;
-    rowError.value = '';
-    deleteErrors.value = {};
-    router.delete(`/dashboard/departments/${id}`, {
-        preserveState: true,
+    if (!deleting.value || deleteForm.processing) return;
+    deleteForm.delete(departmentDeleteRoute(deleting.value.id).url, {
         preserveScroll: true,
+        onError: (errors) => {
+            if (!deleting.value)
+                rowError.value = Object.values(errors).join(' ');
+        },
         onSuccess: () => {
-            deleteDialogOpen.value = false;
-        },
-        onError: (e) => {
-            rowProcessing.value = null;
-            deleteErrors.value = e;
-            if (!deleteDialogOpen.value)
-                rowError.value = Object.values(e).join(' ');
-        },
-        onFinish: () => {
-            rowProcessing.value = null;
+            deleting.value = null;
         },
     });
 }
 
 function toggleActive(dept: Department) {
-    if (rowProcessing.value !== null) return;
-    rowProcessing.value = dept.id;
+    if (pendingRow.value !== null) return;
+    pendingRow.value = dept.id;
     rowError.value = '';
     router.put(
-        `/dashboard/departments/${dept.id}`,
+        departmentUpdateRoute(dept.id).url,
         {
             name: dept.name,
             project_id: dept.project_id,
             is_active: !dept.is_active,
         },
         {
-            preserveState: true,
-            onError: (e) => {
-                rowProcessing.value = null;
-                rowError.value = Object.values(e).join(' ');
+            preserveScroll: true,
+            onError: (errors) => {
+                rowError.value = Object.values(errors).join(' ');
             },
             onFinish: () => {
-                rowProcessing.value = null;
+                pendingRow.value = null;
             },
         },
     );
@@ -224,7 +179,6 @@ function toggleActive(dept: Department) {
 <template>
     <AppLayout :breadcrumbs="breadcrumbs">
         <AppPage>
-            <!-- Header -->
             <PageHeader
                 title="Департаменты"
                 description="Управление списком департаментов"
@@ -235,26 +189,23 @@ function toggleActive(dept: Department) {
                         id="department-add"
                         density="toolbar"
                         @click="openCreate"
-                    >
-                        <Plus class="mr-2 h-4 w-4" /> Добавить
-                    </ActionButton></template
+                        ><Plus class="size-4" />Добавить
+                        департамент</ActionButton
+                    ></template
                 >
             </PageHeader>
-            <p
+            <ContentState
+                v-if="pendingRow !== null"
+                kind="loading"
+                layout="inline"
+                message="Сохраняем изменения…"
+            />
+            <ContentState
                 v-if="rowError"
-                role="alert"
-                class="rounded-lg border border-destructive/30 p-4 text-sm text-destructive"
-            >
-                {{ rowError }}
-            </p>
-            <p
-                v-if="rowProcessing !== null"
-                role="status"
-                class="text-sm text-muted-foreground"
-            >
-                Сохраняем изменения…
-            </p>
-
+                kind="error"
+                layout="notice"
+                :message="rowError"
+            />
             <!-- List -->
             <Card>
                 <CardHeader class="pb-3">
@@ -325,7 +276,10 @@ function toggleActive(dept: Department) {
                                     :id="`department-active-${dept.id}`"
                                     :model-value="Boolean(dept.is_active)"
                                     :aria-label="`Активность департамента ${dept.name}`"
-                                    :disabled="rowProcessing !== null"
+                                    :disabled="
+                                        pendingRow !== null ||
+                                        deleteForm.processing
+                                    "
                                     @update:model-value="toggleActive(dept)"
                                 />
                                 <span>
@@ -341,7 +295,10 @@ function toggleActive(dept: Department) {
                                     variant="outline"
                                     class="min-h-11 px-2"
                                     :aria-label="`Редактировать департамент ${dept.name}`"
-                                    :disabled="rowProcessing !== null"
+                                    :disabled="
+                                        pendingRow !== null ||
+                                        deleteForm.processing
+                                    "
                                     @click="openEdit(dept)"
                                 >
                                     <Pencil
@@ -355,7 +312,10 @@ function toggleActive(dept: Department) {
                                             variant="outline"
                                             class="min-h-11 px-2"
                                             :aria-label="`Ещё действия: ${dept.name}`"
-                                            :disabled="rowProcessing !== null"
+                                            :disabled="
+                                                pendingRow !== null ||
+                                                deleteForm.processing
+                                            "
                                             ><MoreHorizontal
                                                 class="size-4"
                                             />Ещё</Button
@@ -365,7 +325,7 @@ function toggleActive(dept: Department) {
                                         align="end"
                                         @close-auto-focus="
                                             (event) => {
-                                                if (deleteDialogOpen)
+                                                if (deleting)
                                                     event.preventDefault();
                                             }
                                         "
@@ -395,122 +355,129 @@ function toggleActive(dept: Department) {
                 </CardContent>
             </Card>
         </AppPage>
-
-        <Dialog v-model:open="deleteDialogOpen">
-            <FormDialog
-                :errors="deleteErrors"
-                @close-auto-focus="restoreDeleteFocus"
-            >
-                <template #header
-                    ><DialogHeader
-                        ><DialogTitle>Удалить департамент?</DialogTitle
-                        ><DialogDescription class="[overflow-wrap:anywhere]"
-                            >Департамент «{{ deleteTarget?.name }}» будет
-                            удалён. Это действие нельзя отменить. Если
-                            департамент ещё нужен для истории, скройте его
-                            переключателем «Активен».</DialogDescription
-                        ></DialogHeader
-                    ></template
-                >
-                <template #actions
-                    ><Button variant="outline" @click="deleteDialogOpen = false"
-                        >Отмена</Button
-                    ><ActionButton
-                        variant="destructive"
-                        :busy="rowProcessing !== null"
-                        busy-label="Удаляем…"
-                        @click="deleteDept"
-                        >Удалить департамент</ActionButton
-                    ></template
-                >
-            </FormDialog>
-        </Dialog>
-
-        <!-- Create / Edit Dialog -->
-        <Dialog v-model:open="dialogOpen">
-            <FormDialog :errors="errors" class="sm:max-w-md">
+        <Dialog
+            :open="dialogOpen"
+            @update:open="!form.processing && (dialogOpen = $event)"
+        >
+            <FormDialog :errors="form.errors" class="sm:max-w-md">
                 <template #header
                     ><DialogHeader>
-                        <DialogTitle>
-                            {{
-                                isEditing
-                                    ? 'Редактировать департамент'
-                                    : 'Новый департамент'
-                            }}
-                        </DialogTitle>
+                        <DialogTitle>{{
+                            isEditing
+                                ? 'Редактировать департамент'
+                                : 'Новый департамент'
+                        }}</DialogTitle>
+                        <DialogDescription
+                            >Укажите название и проект, к которому относится
+                            департамент.</DialogDescription
+                        >
                     </DialogHeader></template
                 >
-
-                <div class="space-y-4">
-                    <!-- Name -->
-                    <FormField
-                        id="dept-name"
-                        label="Название *"
-                        :error="errors.name"
-                        v-slot="{ attrs }"
+                <form id="department-form" novalidate @submit.prevent="submit">
+                    <fieldset
+                        :disabled="form.processing"
+                        class="min-w-0 space-y-4"
                     >
-                        <Input
-                            v-bind="attrs"
-                            :disabled="processing"
-                            v-model="form.name"
-                            placeholder="Отдел финансов"
-                        />
-                    </FormField>
-
-                    <!-- Project -->
-                    <FormField
-                        id="dept-project"
-                        label="Проект *"
-                        :error="errors.project_id"
-                        v-slot="{ attrs }"
-                    >
-                        <Select
-                            v-model="form.project_id"
-                            :disabled="processing"
+                        <FormField
+                            id="dept-name"
+                            label="Название *"
+                            :error="form.errors.name"
+                            v-slot="{ attrs }"
                         >
-                            <SelectTrigger v-bind="attrs" class="w-full">
-                                <SelectValue placeholder="Выберите проект" />
-                            </SelectTrigger>
-                            <SelectContent>
-                                <SelectItem
-                                    v-for="p in projects"
-                                    :key="p.id"
-                                    :value="String(p.id)"
+                            <Input
+                                v-model="form.name"
+                                v-bind="attrs"
+                                aria-required="true"
+                                placeholder="Отдел финансов"
+                            />
+                        </FormField>
+                        <FormField
+                            id="dept-project"
+                            label="Проект *"
+                            :error="form.errors.project_id"
+                            v-slot="{ attrs }"
+                        >
+                            <Select
+                                v-model="form.project_id"
+                                :disabled="form.processing"
+                            >
+                                <SelectTrigger
+                                    v-bind="attrs"
+                                    aria-required="true"
+                                    class="w-full"
+                                    ><SelectValue placeholder="Выберите проект"
+                                /></SelectTrigger>
+                                <SelectContent
+                                    ><SelectItem
+                                        v-for="p in projects"
+                                        :key="p.id"
+                                        :value="String(p.id)"
+                                        >{{ p.name }}</SelectItem
+                                    ></SelectContent
                                 >
-                                    {{ p.name }}
-                                </SelectItem>
-                            </SelectContent>
-                        </Select>
-                    </FormField>
-
-                    <!-- Active -->
-                    <Label
-                        for="dept-active"
-                        class="inline-flex min-h-11 cursor-pointer items-center gap-3 rounded-md pr-2 focus-within:ring-2 focus-within:ring-ring"
-                    >
-                        <Switch
-                            v-model="form.is_active"
-                            id="dept-active"
-                            :disabled="processing"
-                        />
-                        <span>Активен (отображается в боте)</span>
-                    </Label>
-                </div>
-
+                            </Select>
+                        </FormField>
+                        <Label
+                            for="dept-active"
+                            class="inline-flex min-h-11 cursor-pointer items-center gap-3 rounded-md pr-2 focus-within:ring-2 focus-within:ring-ring"
+                        >
+                            <Switch v-model="form.is_active" id="dept-active" />
+                            <span>Активен (отображается в боте)</span>
+                        </Label>
+                    </fieldset>
+                </form>
                 <template #actions>
                     <Button
                         variant="outline"
-                        :disabled="processing"
+                        :disabled="form.processing"
                         @click="dialogOpen = false"
                         >Отмена</Button
                     >
                     <ActionButton
-                        :busy="processing"
+                        type="submit"
+                        form="department-form"
+                        :busy="form.processing"
                         :busy-label="isEditing ? 'Сохраняем…' : 'Создаём…'"
-                        @click="submit"
+                        >{{ isEditing ? 'Сохранить' : 'Создать' }}</ActionButton
                     >
-                        {{ isEditing ? 'Сохранить' : 'Создать' }}
-                    </ActionButton>
+                </template>
+            </FormDialog>
+        </Dialog>
+        <Dialog
+            :open="Boolean(deleting)"
+            @update:open="
+                !$event && !deleteForm.processing && (deleting = null)
+            "
+        >
+            <FormDialog
+                :errors="deleteForm.errors"
+                class="sm:max-w-md"
+                @close-auto-focus="restoreDeleteFocus"
+            >
+                <template #header
+                    ><DialogHeader>
+                        <DialogTitle>Удалить департамент?</DialogTitle>
+                        <DialogDescription class="break-words"
+                            >Департамент «{{ deleting?.name }}» будет удалён из
+                            справочника. Это действие нельзя
+                            отменить.</DialogDescription
+                        >
+                    </DialogHeader></template
+                >
+                <template #actions>
+                    <Button
+                        variant="outline"
+                        :disabled="deleteForm.processing"
+                        @click="deleting = null"
+                        >Отмена</Button
+                    >
+                    <ActionButton
+                        variant="destructive"
+                        :busy="deleteForm.processing"
+                        busy-label="Удаляем…"
+                        @click="deleteDept"
+                        >Удалить департамент</ActionButton
+                    >
                 </template>
             </FormDialog>
         </Dialog>

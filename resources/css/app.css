@@ -169,6 +169,18 @@
     body {
         @apply bg-background text-foreground;
     }
+    /*
+     * Desktop inset layout: the fixed sidebar and the page around the rounded
+     * content card share the sidebar colour. Paint the canvas (the html
+     * background from app.blade.php) the same colour so elastic overscroll
+     * does not reveal a darker strip and a square-cornered sidebar panel.
+     * Mobile has no inset variant and keeps the default background.
+     */
+    html:has([data-slot='sidebar'][data-variant='inset']):has(
+            [data-approval-interface]
+        ) {
+        @apply bg-sidebar;
+    }
 }
 
 @layer base {

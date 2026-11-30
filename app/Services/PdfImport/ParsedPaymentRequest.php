@@ -16,8 +16,7 @@ class ParsedPaymentRequest
         public readonly array $inns,
         public readonly array $bankAccounts,
         public readonly array $mfos,
-    ) {
-    }
+    ) {}
 
     public function toArray(): array
     {

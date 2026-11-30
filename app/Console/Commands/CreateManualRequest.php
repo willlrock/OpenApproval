@@ -2,19 +2,12 @@
 
 namespace App\Console\Commands;
 
-use App\Models\ApprovalRequest;
 use App\Models\Project;
-use App\Models\RequestApproval;
-use App\Models\RequestItem;
-use App\Models\RequestTranche;
 use App\Models\Supplier;
 use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
-use SergiX44\Nutgram\Nutgram;
-use SergiX44\Nutgram\Telegram\Types\Keyboard\InlineKeyboardButton;
-use SergiX44\Nutgram\Telegram\Types\Keyboard\InlineKeyboardMarkup;
 
 /**
  * Ручное создание заявки на расход — для случаев, когда диалог в боте «умер»
@@ -23,10 +16,10 @@ use SergiX44\Nutgram\Telegram\Types\Keyboard\InlineKeyboardMarkup;
  *
  * Пример:
  *  php artisan request:create-manual \
- *    --applicant="Иванов" --project="Demo project" --supplier="Рынок" \
+ *    --applicant="Демо заявитель" --project="Demo project" --supplier="Рынок" \
  *    --currency=UZS --tx=cash --deadline="11.06.2026" \
- *    --item="ягода ежевика свежая|№ 2293 от 6 июня 2026 г.|250000|3.5" \
- *    --approver="Зияев" --approver="Covino" --approver="Шукуров" --approver="Эгамбердиев" \
+ *    --item="Материалы|Счёт № 123|250000|3.5" \
+ *    --approver="Согласующий один" --approver="Согласующий два" \
  *    --notify
  */
 class CreateManualRequest extends Command
@@ -45,7 +38,7 @@ class CreateManualRequest extends Command
 
     protected $description = 'Вручную создать заявку на расход (восстановление зависшего диалога бота)';
 
-    public function handle(Nutgram $bot): int
+    public function handle(): int
     {
         $applicant = $this->resolveUser((string) $this->option('applicant'), 'заявитель');
         if (! $applicant) {
@@ -73,6 +66,9 @@ class CreateManualRequest extends Command
 
         try {
             $deadline = Carbon::createFromFormat('d.m.Y', (string) $this->option('deadline'))->startOfDay();
+            if ($deadline->format('d.m.Y') !== (string) $this->option('deadline')) {
+                throw new \InvalidArgumentException('Invalid date');
+            }
         } catch (\Throwable) {
             $this->error('Укажите дедлайн в формате дд.мм.гггг, например --deadline="11.06.2026"');
 
@@ -87,12 +83,20 @@ class CreateManualRequest extends Command
 
                 return self::FAILURE;
             }
+            if (\Illuminate\Support\Facades\Validator::make(['price' => $parts[2], 'quantity' => $parts[3]], [
+                'price' => 'required|numeric|min:0|max:1000000000|decimal:0,2',
+                'quantity' => 'required|numeric|min:0.001|max:100000000|decimal:0,3',
+            ])->fails()) {
+                $this->error('Проверьте цену и количество: цена до 1 000 000 000 с 2 знаками, количество до 100 000 000 с 3 знаками.');
+
+                return self::FAILURE;
+            }
             $items[] = [
                 'name' => $parts[0],
                 'description' => $parts[1] !== '' ? $parts[1] : null,
                 'price_per_unit' => (float) $parts[2],
                 'quantity' => (float) $parts[3],
-                'total_price' => round((float) $parts[2] * (float) $parts[3], 2),
+                'total_price' => \App\Support\RequestAmount::lineTotalCents($parts[3], $parts[2]) / 100,
             ];
         }
         if (empty($items)) {
@@ -116,7 +120,6 @@ class CreateManualRequest extends Command
         }
 
         $supplierName = trim((string) $this->option('supplier'));
-        $supplierRecord = $supplierName !== '' ? Supplier::firstOrCreate(['name' => $supplierName]) : null;
 
         $grandTotal = array_sum(array_column($items, 'total_price'));
 
@@ -145,84 +148,37 @@ class CreateManualRequest extends Command
             return self::SUCCESS;
         }
 
-        $request = DB::transaction(function () use ($applicant, $project, $currency, $tx, $deadline, $items, $approvers, $supplierName, $supplierRecord, $grandTotal) {
-            $request = ApprovalRequest::create([
-                'type' => 'approval',
-                'project_id' => $project->id,
-                'applicant_id' => $applicant->id,
-                'name' => $items[0]['name'],
-                'currency' => $currency,
-                'total_price' => $grandTotal,
-                'transaction_type' => $tx,
-                'supplier_name' => $supplierName !== '' ? $supplierName : null,
-                'supplier_inn' => $supplierRecord?->inn,
-                'supplier_id' => $supplierRecord?->id,
-                'status' => 'pending_approval',
-                'expected_approval_level' => 1,
-                'deadline_date' => $deadline,
-            ]);
+        try {
+            $request = DB::transaction(function () use ($applicant, $project, $currency, $tx, $deadline, $items, $approvers, $supplierName) {
+                $supplier = $supplierName !== '' ? app(\App\Services\SupplierDirectory::class)->resolve(['name' => $supplierName]) : null;
 
-            foreach ($items as $item) {
-                RequestItem::create(['approval_request_id' => $request->id] + $item);
-            }
+                return app(\App\Services\ApprovalRequestCreation::class)->create($applicant, [
+                    'type' => 'approval', 'project_id' => $project->id, 'currency' => $currency,
+                    'transaction_type' => $tx, 'supplier_id' => $supplier?->id, 'supplier_name' => $supplierName,
+                    'deadline_date' => $deadline->toDateString(), 'items' => $items,
+                    'approvers' => array_map(fn (User $user) => $user->id, $approvers),
+                ], notify: (bool) $this->option('notify'));
+            });
+        } catch (\Illuminate\Validation\ValidationException $error) {
+            $this->error(implode("\n", \Illuminate\Support\Arr::flatten($error->errors())));
 
-            foreach ($approvers as $index => $approver) {
-                RequestApproval::create([
-                    'approval_request_id' => $request->id,
-                    'approver_id' => $approver->id,
-                    'level' => $index + 1,
-                    'status' => 'pending',
-                ]);
-            }
+            return self::FAILURE;
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $error) {
+            $this->error($error->getMessage() ?: 'Заявитель или маршрут согласования недоступен.');
 
-            RequestTranche::create([
-                'approval_request_id' => $request->id,
-                'amount' => $grandTotal,
-                'percent' => 100,
-                'due_date' => now(),
-                'comment' => 'Единовременный платёж',
-                'status' => 'pending',
-            ]);
-
-            return $request;
-        });
+            return self::FAILURE;
+        }
 
         $this->info("✅ Заявка #{$request->id} создана.");
 
         if ($this->option('notify')) {
-            $this->notifyFirstApprover($bot, $request, $applicant, $approvers[0], $items, $grandTotal);
+            app(\App\Services\RequestCreationNotifier::class)->deliver($request->id);
+            $this->info('Уведомление поставлено в надёжную очередь; неудачная отправка будет повторена.');
         } else {
             $this->warn('Уведомление согласующему НЕ отправлено (добавьте --notify).');
         }
 
         return self::SUCCESS;
-    }
-
-    protected function notifyFirstApprover(Nutgram $bot, ApprovalRequest $request, User $applicant, User $approver, array $items, float $grandTotal): void
-    {
-        if (! $approver->telegram_id) {
-            $this->warn("У согласующего {$approver->full_name} не указан telegram_id — уведомление не отправлено.");
-
-            return;
-        }
-
-        $lang = $approver->lang ?? 'ru';
-        $pages = app(\App\Services\ApprovalNotificationMessage::class)->pages($request, $lang, true);
-
-        $keyboard = InlineKeyboardMarkup::make()->addRow(
-            InlineKeyboardButton::make(__('bot.notify_approve_btn', [], $lang), callback_data: "approve:{$request->id}_{$request->revision}"),
-            InlineKeyboardButton::make(__('bot.notify_reject_btn', [], $lang), callback_data: "reject:{$request->id}_{$request->revision}")
-        )->addRow(InlineKeyboardButton::make(__('notifications.open_request', [], $lang), url: route('requests.detail', $request->id)));
-
-        try {
-            foreach ($pages as $index => $page) {
-                $bot->sendMessage($page, chat_id: $approver->telegram_id, parse_mode: 'HTML', reply_markup: $index === array_key_last($pages) ? $keyboard : null);
-            }
-            $request->approvals()->where('level', 1)->update(['notified_at' => now()]);
-            $this->info("📨 Уведомление отправлено: {$approver->full_name}");
-        } catch (\Throwable $e) {
-            $this->error("Не удалось отправить уведомление: {$e->getMessage()}");
-        }
     }
 
     protected function resolveUser(string $needle, string $label): ?User
@@ -236,7 +192,7 @@ class CreateManualRequest extends Command
 
         $query = is_numeric($needle)
             ? User::where('id', (int) $needle)->orWhere('telegram_id', (int) $needle)
-            : User::where('full_name', 'ILIKE', "%{$needle}%");
+            : User::whereLike('full_name', "%{$needle}%");
 
         $matches = $query->get();
 
@@ -266,7 +222,7 @@ class CreateManualRequest extends Command
 
         $query = is_numeric($needle)
             ? Project::where('id', (int) $needle)
-            : Project::where('name', 'ILIKE', "%{$needle}%");
+            : Project::whereLike('name', "%{$needle}%");
 
         $matches = $query->get();
 

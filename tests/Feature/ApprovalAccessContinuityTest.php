@@ -4,9 +4,8 @@ use App\Models\ApprovalRequest;
 use App\Models\User;
 use App\Services\ApprovalParticipantPolicy;
 use App\Services\UserAdministration;
-use App\Telegram\Conversations\AdminPanel;
-use SergiX44\Nutgram\Nutgram;
-use SergiX44\Nutgram\Telegram\Types\Inline\CallbackQuery;
+
+require_once __DIR__.'/../Support/TelegramDialogHarness.php';
 
 beforeEach(function () {
     seedRoles();
@@ -65,16 +64,13 @@ test('project toggles still allow adding projects and removing unrelated ones', 
 
 test('Telegram project removal pauses the route through the shared recovery service', function (int $level) {
     $request = continuityRequest($level);
-    $callback = new CallbackQuery;
-    $callback->data = 'up_toggle:'.$this->project->id;
-    $bot = Mockery::mock(Nutgram::class);
-    $bot->shouldReceive('userId')->andReturn($this->admin->telegram_id);
-    $bot->shouldReceive('isCallbackQuery')->andReturnTrue();
-    $bot->shouldReceive('callbackQuery')->andReturn($callback);
-    $bot->shouldReceive('answerCallbackQuery')->once()->andReturnNull();
-    $conversation = new ContinuityAdminPanelProbe;
+    [$bot, $state] = flowBot($this->admin);
+    $conversation = flowDialog('admin');
     $conversation->editingUserId = $this->signer->id;
-    $conversation->handleUserProjectToggle($bot);
+    dialogInput($conversation, $bot, $state, 'handleUserAction', callback: 'adm:user_projects_direct');
+    $keyboard = end($state->messages)['reply_markup']->inline_keyboard;
+    $revoke = collect($keyboard)->flatten(1)->first(fn ($button) => str_ends_with($button->callback_data, ':'.$this->project->id.':0'));
+    dialogInput($conversation, $bot, $state, 'handleUserProjectToggle', callback: $revoke->callback_data);
 
     expect($this->signer->projects()->whereKey($this->project->id)->exists())->toBeFalse()
         ->and($request->fresh()->status)->toBe('approval_paused')
@@ -88,8 +84,3 @@ test('management document approvals pause when their participant loses the proje
 
     expect($request->fresh()->status)->toBe('approval_paused');
 });
-
-class ContinuityAdminPanelProbe extends AdminPanel
-{
-    protected function manageUserProjects(Nutgram $bot) {}
-}

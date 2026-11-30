@@ -2,7 +2,8 @@
 
 namespace App\Telegram\Conversations;
 
-use App\Concerns\ConversationHelpers;
+use App\Concerns\ResilientCallbackAcknowledgements;
+use App\Concerns\ResilientTelegramReplies;
 use App\Helpers\BotLang;
 use App\Models\ApprovalRequest;
 use App\Models\User;
@@ -13,15 +14,20 @@ use SergiX44\Nutgram\Telegram\Types\Keyboard\InlineKeyboardMarkup;
 
 class ManagePayment extends Conversation
 {
-    use ConversationHelpers;
+    use ResilientCallbackAcknowledgements;
+    use ResilientTelegramReplies;
 
     public ?int $requestId = null;
 
     public ?int $currentTrancheId = null;
 
+    public ?string $trancheStateToken = null;
+
     public ?string $promisedDate = null;
 
     public string $fromFilter = 'pending';
+
+    protected ?string $paymentActionsToken = null;
 
     public function start(Nutgram $bot, int $requestId = 0, string $fromFilter = 'pending')
     {
@@ -40,10 +46,10 @@ class ManagePayment extends Conversation
         $lang = BotLang::getLang($bot);
 
         $summary = __('bot.pay_title', ['id' => $request->id], $lang)."\n\n";
-        $summary .= __('bot.pay_project', ['name' => $request->project?->name ?? 'N/A'], $lang)."\n";
+        $summary .= __('bot.pay_project', ['name' => htmlspecialchars($request->project->name ?? 'N/A')], $lang)."\n";
         $summary .= __('bot.pay_supplier', ['name' => htmlspecialchars($request->supplier_name)], $lang)."\n";
         $summary .= __('bot.pay_total', [
-            'total' => number_format($request->total_price, 2, '.', ' '),
+            'total' => \App\Support\TelegramFormat::amount($request->total_price),
             'currency' => $request->currency,
         ], $lang)."\n";
 
@@ -57,42 +63,57 @@ class ManagePayment extends Conversation
         $summary .= __('bot.pay_tranches_header', [], $lang)."\n";
 
         $keyboard = InlineKeyboardMarkup::make();
+        $isCash = $request->transaction_type === 'cash';
 
         foreach ($request->tranches as $i => $t) {
             $statusIcon = match ($t->status) {
                 'paid' => '✅', 'failed' => '❌', default => '⏳'
             };
             $date = $t->due_date ? $t->due_date->format('d.m.Y') : '—';
-            $statusLabel = match ($t->status) {
-                'paid' => __('bot.pay_tranche_paid', [], $lang),
-                'failed' => __('bot.pay_tranche_failed', [], $lang),
+            $statusLabel = match (true) {
+                isset($t->cash_handover['disputed_at']) => ' · '.__('notifications.cash_disputed_status', [], $lang),
+                $t->status === 'paid' => __('bot.pay_tranche_paid', [], $lang),
+                $t->status === 'failed' => __('bot.pay_tranche_failed', [], $lang),
+                isset($t->cash_handover['prepared_at']) => ' · '.__('notifications.cash_ready_status', [], $lang),
                 default => '',
             };
-            $summary .= ($t->promised_date ? 'Обещано: '.$t->promised_date->format('d.m.Y')."\n" : '').($i + 1).". {$statusIcon} {$date} — ".number_format($t->amount, 2, '.', ' ')." {$request->currency}{$statusLabel}\n";
+            $summary .= ($t->promised_date ? __('bot.pay_promised_label', ['date' => $t->promised_date->format('d.m.Y')], $lang)."\n" : '').($i + 1).". {$statusIcon} {$date} — ".\App\Support\TelegramFormat::amount($t->amount)." {$request->currency}{$statusLabel}\n";
 
-            if ($t->status !== 'paid') {
+            if ($t->status === 'failed') {
+                $summary .= __('notifications.failure_reason', [], $lang).': '.htmlspecialchars($t->failure_reason ?: '—')."\n";
+            }
+            if (! $isCash && $t->status !== 'paid') {
                 $keyboard->addRow(InlineKeyboardButton::make(
-                    __('bot.pay_tranche_pay_btn', [
+                    __($t->status === 'failed' ? 'bot.pay_tranche_retry_btn' : 'bot.pay_tranche_pay_btn', [
                         'num' => $i + 1,
-                        'amount' => number_format($t->amount, 2, '.', ' '),
+                        'amount' => \App\Support\TelegramFormat::amount($t->amount),
                     ], $lang),
                     callback_data: "pay_tranche:{$t->id}"
                 ));
             }
         }
 
-        $commitBtnLabel = ($request->transaction_type === 'cash')
+        if ($isCash && $request->tranches->contains(fn ($tranche) => $tranche->status !== 'paid')) {
+            $keyboard->addRow(InlineKeyboardButton::make(__('notifications.cash_finance_button', [], $lang),
+                url: route('finance.requests.detail', ['id' => $request->id])));
+        }
+
+        $commitBtnLabel = $isCash
             ? __('bot.pay_commit_cash_btn', [], $lang)
             : __('bot.pay_commit_bank_btn', [], $lang);
 
-        $keyboard->addRow(InlineKeyboardButton::make($commitBtnLabel, callback_data: 'pay:commit'));
+        $this->paymentActionsToken = bin2hex(random_bytes(12));
+        $keyboard->addRow(InlineKeyboardButton::make($commitBtnLabel, callback_data: 'pay:commit:'.$this->paymentActionsToken));
         if ($request->tranches->contains('status', 'pending')) {
-            $keyboard->addRow(InlineKeyboardButton::make(__('bot.pay_reject_btn', [], $lang), callback_data: 'pay:reject'));
+            $keyboard->addRow(InlineKeyboardButton::make(__('bot.pay_reject_btn', [], $lang), callback_data: 'pay:reject:'.$this->paymentActionsToken));
         }
         $keyboard->addRow(InlineKeyboardButton::make(__('bot.pay_download_pdf_btn', [], $lang), callback_data: 'pay:download_pdf'));
         $keyboard->addRow(InlineKeyboardButton::make(__('bot.adm_back_to_list_btn', [], $lang), callback_data: 'pay:back'));
 
-        $bot->sendMessage($summary, parse_mode: 'HTML', reply_markup: $keyboard);
+        $pages = app(\App\Services\TelegramHtmlMessage::class)->pages($summary);
+        foreach ($pages as $index => $page) {
+            $this->sendConversationMessage($bot, $page, parse_mode: 'HTML', reply_markup: $index === array_key_last($pages) ? $keyboard : null);
+        }
         $this->next('handleChoice');
     }
 
@@ -100,7 +121,7 @@ class ManagePayment extends Conversation
     {
         if (! $bot->isCallbackQuery()) {
             $lang = BotLang::getLang($bot);
-            $bot->sendMessage(__('bot.pay_select_tranche', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.pay_select_tranche', [], $lang));
 
             return;
         }
@@ -109,7 +130,7 @@ class ManagePayment extends Conversation
         $lang = BotLang::getLang($bot);
 
         if ($data === 'pay:back') {
-            $bot->answerCallbackQuery();
+            $this->acknowledgeCallback($bot);
             FinancePanel::begin($bot, data: [$this->fromFilter]);
             $this->end();
 
@@ -122,38 +143,50 @@ class ManagePayment extends Conversation
         }
 
         if ($data === 'pay:download_pdf') {
-            $bot->answerCallbackQuery();
+            $this->acknowledgeCallback($bot);
             if ($request->pdf_url) {
                 $path = \Illuminate\Support\Facades\Storage::disk('local')->path($request->pdf_url);
                 if (file_exists($path)) {
-                    $bot->sendDocument(
-                        \SergiX44\Nutgram\Telegram\Types\Internal\InputFile::make(fopen($path, 'r')),
-                        caption: __('bot.cb_pdf_caption', ['id' => $request->id], $lang)
-                    );
+                    $document = \SergiX44\Nutgram\Telegram\Types\Internal\InputFile::make(fopen($path, 'r'));
+                    try {
+                        $bot->sendDocument($document, caption: __('bot.cb_pdf_caption', ['id' => $request->id], $lang));
+                    } finally {
+                        $document->getResource()->close();
+                    }
                 } else {
-                    $bot->sendMessage(__('bot.pay_pdf_not_found', [], $lang));
+                    $this->sendConversationMessage($bot, __('bot.pay_pdf_not_found', [], $lang));
                 }
             } else {
-                $bot->sendMessage(__('bot.pay_pdf_not_generated', [], $lang));
+                $this->sendConversationMessage($bot, __('bot.pay_pdf_not_generated', [], $lang));
             }
             $this->showTranches($bot, $request);
 
             return;
         }
 
-        if ($data === 'pay:commit') {
-            $bot->answerCallbackQuery();
-            $prompt = 'Укажите обещанную дату для неоплаченных траншей (дд.мм.гггг). Согласованные сроки останутся прежними.';
+        $parts = explode(':', $data ?? '', 3);
+        $action = $parts[1] ?? null;
+        if ($parts[0] === 'pay' && in_array($action, ['commit', 'reject'], true)
+            && ($this->paymentActionsToken === null || ! hash_equals($this->paymentActionsToken, $parts[2] ?? ''))) {
+            $this->acknowledgeCallback($bot, text: __('bot.cb_creation_button_expired', [], $lang), show_alert: true);
 
-            $bot->sendMessage($prompt, parse_mode: 'HTML', reply_markup: $this->cancelButton($bot));
+            return;
+        }
+
+        if ($parts[0] === 'pay' && $action === 'commit') {
+            $this->acknowledgeCallback($bot);
+            $prompt = __('bot.pay_promise_prompt', [], $lang);
+
+            $this->sendConversationMessage($bot, $prompt, parse_mode: 'HTML', reply_markup: $this->cancelButton($bot));
             $this->next('handleCommitDate');
 
             return;
         }
 
-        if ($data === 'pay:reject') {
-            $bot->answerCallbackQuery();
-            $bot->sendMessage(
+        if ($parts[0] === 'pay' && $action === 'reject' && $request->tranches->contains('status', 'pending')) {
+            $this->acknowledgeCallback($bot);
+            $this->sendConversationMessage(
+                $bot,
                 __('bot.pay_reject_reason', [], $lang),
                 parse_mode: 'HTML',
                 reply_markup: $this->cancelButton($bot)
@@ -164,21 +197,33 @@ class ManagePayment extends Conversation
         }
 
         if (str_starts_with($data, 'pay_tranche:')) {
+            if ($request->transaction_type === 'cash') {
+                $this->acknowledgeCallback($bot);
+                $this->showTranches($bot, $request);
+
+                return;
+            }
+            $this->trancheStateToken = null;
             $this->currentTrancheId = (int) explode(':', $data)[1];
-            $bot->answerCallbackQuery();
+            $this->acknowledgeCallback($bot);
 
             $tranche = $request->tranches()
                 ->where('status', '!=', 'paid')
                 ->find($this->currentTrancheId);
             if (! $tranche) {
-                $bot->sendMessage(__('bot.pay_request_not_found', [], $lang));
+                $this->sendConversationMessage($bot, __('bot.pay_request_not_found', [], $lang));
                 $this->showTranches($bot, $request);
 
                 return;
             }
-            $bot->sendMessage(
+            $this->trancheStateToken = $tranche->stateToken();
+            if ($tranche->status === 'failed') {
+                $this->sendConversationMessage($bot, __('bot.pay_retry_reason', ['reason' => $tranche->failure_reason ?? '—'], $lang));
+            }
+            $this->sendConversationMessage(
+                $bot,
                 __('bot.pay_proof_prompt', [
-                    'amount' => number_format($tranche->amount, 2, '.', ' '),
+                    'amount' => \App\Support\TelegramFormat::amount($tranche->amount),
                     'currency' => $request->currency,
                 ], $lang),
                 parse_mode: 'HTML',
@@ -206,7 +251,7 @@ class ManagePayment extends Conversation
         $lang = BotLang::getLang($bot);
 
         if (! $fileId) {
-            $bot->sendMessage(__('bot.pay_send_proof', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.pay_send_proof', [], $lang));
 
             return;
         }
@@ -220,7 +265,7 @@ class ManagePayment extends Conversation
             ->where('status', '!=', 'paid')
             ->find($this->currentTrancheId);
         if (! $tranche) {
-            $bot->sendMessage(__('bot.pay_request_not_found', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.pay_request_not_found', [], $lang));
             $this->start($bot, $this->requestId, $this->fromFilter);
 
             return;
@@ -228,17 +273,19 @@ class ManagePayment extends Conversation
         try {
             [$request, $tranche] = app(\App\Services\TrancheWorkflow::class)->update(
                 User::where('telegram_id', $bot->userId())->firstOrFail(), $request->id, $tranche->id,
-                ['status' => 'paid'], telegramProof: $fileId
+                ['status' => 'paid', ...($this->trancheStateToken ? ['state_token' => $this->trancheStateToken] : [])], telegramProof: $fileId, requireStateToken: true
             );
         } catch (\Illuminate\Validation\ValidationException $e) {
-            $bot->sendMessage(implode("\n", \Illuminate\Support\Arr::flatten($e->errors())));
+            $this->sendConversationMessage($bot, implode("\n", \Illuminate\Support\Arr::flatten($e->errors())));
+
+            return;
+        } catch (\Throwable $error) {
+            $this->sendConversationMessage($bot, app(\App\Services\TelegramOperationErrors::class)->message($error, 'bot.operation_access_changed', $lang, 'payment.pay'));
 
             return;
         }
-        $allPaid = $request->status === 'paid';
-
-        $bot->sendMessage(__('bot.pay_tranche_paid_msg', [
-            'amount' => number_format($tranche->amount, 2, '.', ' '),
+        $this->sendConversationMessage($bot, __('bot.pay_tranche_paid_msg', [
+            'amount' => \App\Support\TelegramFormat::amount($tranche->amount),
             'currency' => $request->currency,
         ], $lang));
 
@@ -254,16 +301,16 @@ class ManagePayment extends Conversation
         if (! $request) {
             return;
         }
-        $text = trim($bot->message()?->text ?? '');
+        $text = trim($bot->message()->text ?? '');
         try {
             \Illuminate\Support\Facades\Validator::make(['date' => $text], ['date' => 'required|date_format:d.m.Y|after_or_equal:today'])->validate();
             $this->promisedDate = \Carbon\Carbon::createFromFormat('d.m.Y', $text)->toDateString();
-        } catch (\Throwable) {
-            $bot->sendMessage('Введите сегодняшнюю или будущую дату в формате дд.мм.гггг.');
+        } catch (\Illuminate\Validation\ValidationException) {
+            $this->sendConversationMessage($bot, __('bot.pay_promise_date_invalid', [], \App\Helpers\BotLang::getLang($bot)));
 
             return;
         }
-        $bot->sendMessage('Укажите причину изменения обещанной даты (обязательно).');
+        $this->sendConversationMessage($bot, __('bot.pay_promise_reason_prompt', [], \App\Helpers\BotLang::getLang($bot)));
         $this->next('handleCommitComment');
     }
 
@@ -272,19 +319,20 @@ class ManagePayment extends Conversation
         if ($this->isCancelled($bot)) {
             return;
         }
-        $reason = $this->validateText($bot, $bot->message()?->text, 'Причина', 1000);
+        $lang = \App\Helpers\BotLang::getLang($bot);
+        $reason = $this->validateText($bot, $bot->message()?->text, __('bot.field_reason', [], $lang), 1000);
         if ($reason === null || ! $this->promisedDate) {
             return;
         }
         try {
             $actor = User::where('telegram_id', $bot->userId())->firstOrFail();
             app(\App\Services\TrancheWorkflow::class)->promise($actor, $this->requestId, $this->promisedDate, $reason);
-        } catch (\Throwable) {
-            $bot->sendMessage('Не удалось изменить срок. Проверьте доступ и состояние заявки.');
+        } catch (\Throwable $error) {
+            $this->sendConversationMessage($bot, app(\App\Services\TelegramOperationErrors::class)->message($error, 'bot.operation_access_changed', $lang, 'payment.promise'));
 
             return;
         }
-        $bot->sendMessage('Обещанная дата сохранена с причиной для неоплаченных траншей.');
+        $this->sendConversationMessage($bot, __('bot.pay_promise_saved', [], $lang));
         $this->start($bot, $this->requestId, $this->fromFilter);
     }
 
@@ -308,22 +356,22 @@ class ManagePayment extends Conversation
             $changed = app(\App\Services\TrancheWorkflow::class)->rejectUnpaid(
                 User::where('telegram_id', $bot->userId())->firstOrFail(), $request->id, $reason
             );
-        } catch (\Throwable) {
-            $bot->sendMessage(__('bot.pay_reject_unavailable', [], $lang));
+        } catch (\Throwable $error) {
+            $this->sendConversationMessage($bot, app(\App\Services\TelegramOperationErrors::class)->message($error, 'bot.pay_reject_unavailable', $lang, 'payment.reject'));
 
             return;
         }
-        $bot->sendMessage(__($changed ? 'bot.pay_reject_sent' : 'bot.pay_reject_already', [], $lang));
+        $this->sendConversationMessage($bot, __($changed ? 'bot.pay_reject_sent' : 'bot.pay_reject_already', [], $lang));
         $this->start($bot, $this->requestId, $this->fromFilter);
     }
 
     protected function loadAuthorizedRequest(Nutgram $bot, array $with = []): ?ApprovalRequest
     {
         $user = User::where('telegram_id', $bot->userId())->first();
-        $lang = $user?->lang ?? BotLang::getLang($bot);
+        $lang = $user->lang ?? BotLang::getLang($bot);
 
         if (! $user || ! $user->isApproved() || (! $user->isAccountant() && ! $user->isTreasurer())) {
-            $bot->sendMessage(__('bot.fin_no_access', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.fin_no_access', [], $lang));
             $this->end();
 
             return null;
@@ -335,7 +383,7 @@ class ManagePayment extends Conversation
 
         $request = $query->find($this->requestId);
         if (! $request) {
-            $bot->sendMessage(__('bot.pay_request_not_found', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.pay_request_not_found', [], $lang));
             $this->end();
         }
 

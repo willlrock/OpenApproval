@@ -3,11 +3,13 @@
 namespace App\Http\Controllers;
 
 use App\Models\ApprovalRequest;
+use App\Models\RequestAttachment;
 use App\Models\RequestDraft;
-use App\Models\RequestDraftFile;
 use App\Models\Supplier;
 use App\Services\ApprovalRequestCreation;
 use App\Services\PdfImport\PaymentRequestPdfImportService;
+use App\Services\RequestDraftLimits;
+use App\Support\RequestStatus;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -22,20 +24,34 @@ class RequestDraftController extends Controller
         return Inertia::render('RequestDrafts/Index', [
             'drafts' => RequestDraft::where('user_id', $http->user()->id)->whereNull('submitted_request_id')->latest('updated_at')->get()->map(fn ($d) => [
                 'id' => $d->id, 'name' => $d->payload['title'] ?? $d->payload['items'][0]['name'] ?? 'Новая заявка', 'type' => $d->payload['type'] ?? 'approval', 'version' => $d->version, 'updated_at' => $d->updated_at->format('d.m.Y H:i'),
+                'expiring' => $d->updated_at->lte(now()->subDays(\App\Services\RequestDraftRetention::DAYS - \App\Services\RequestDraftRetention::WARNING_DAYS)),
             ]),
-            'submitted' => ApprovalRequest::where('applicant_id', $http->user()->id)->latest()->paginate(15)->through(fn ($r) => $r->only(['id', 'name', 'type', 'status', 'total_price', 'currency'])),
+            'submitted' => ApprovalRequest::submittedBy($http->user())->latest()->paginate(15)->through(fn ($r) => $r->only(['id', 'name', 'type', 'status', 'total_price', 'currency'])),
         ]);
     }
 
     public function destroy(Request $http, string $id)
     {
-        DB::transaction(function () use ($http, $id) {
-            $draft = $this->locked($http, $id);
-            $paths = $draft->files()->pluck('path')->all();
-            $draft->files()->delete();
-            $draft->delete();
-            $this->deleteUnreferencedFiles($paths);
-        });
+        try {
+            DB::transaction(function () use ($http, $id) {
+                $draft = $this->locked($http, $id);
+                app(\App\Services\DraftFileCleanup::class)->removeDraft($draft);
+            });
+        } catch (\Illuminate\Database\Eloquent\ModelNotFoundException|\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e) {
+            // JSON clients keep the plain 404/409. The page gets an answer its
+            // delete dialog can show instead of Inertia's error window.
+            $status = $e instanceof \Illuminate\Database\Eloquent\ModelNotFoundException ? 404 : $e->getStatusCode();
+            if ($http->expectsJson() || ! in_array($status, [404, 409], true)) {
+                throw $e;
+            }
+            if ($status === 404) {
+                return to_route('request-drafts.index')->with('success', 'Черновик уже удалён.');
+            }
+
+            return to_route('request-drafts.index')->withErrors([
+                'draft' => 'Черновик изменили в другой вкладке или уже отправили. Список обновлён: проверьте черновик и подтвердите удаление ещё раз.',
+            ]);
+        }
 
         return to_route('request-drafts.index')->with('success', 'Черновик удалён.');
     }
@@ -44,13 +60,13 @@ class RequestDraftController extends Controller
     {
         $draft = DB::transaction(function () use ($http, $id) {
             $source = ApprovalRequest::where('applicant_id', $http->user()->id)->lockForUpdate()->findOrFail($id);
-            abort_unless(in_array($source->status, ['rejected', 'revision_requested']) && in_array($source->type, ['approval', 'supply']) && ! $source->supply_applicant_id && ! $source->tranches()->where('status', 'paid')->exists(), 409);
+            abort_unless(in_array($source->status, RequestStatus::RETURNED) && in_array($source->type, ['approval', 'supply']) && ! $source->supply_applicant_id && ! $source->tranches()->where('status', 'paid')->exists(), 409);
             $existing = RequestDraft::where('user_id', $http->user()->id)->where('source_request_id', $id)->where('is_revision', true)->where('source_revision', $source->revision)->whereNull('submitted_request_id')->first();
             if ($existing) {
                 return $existing;
             }
 
-            $draft = RequestDraft::create(['id' => (string) Str::uuid(), 'user_id' => $http->user()->id, 'source_request_id' => $id, 'is_revision' => true, 'source_revision' => $source->revision, 'payload' => [
+            $draft = app(RequestDraftLimits::class)->create(['id' => (string) Str::uuid(), 'user_id' => $http->user()->id, 'source_request_id' => $id, 'is_revision' => true, 'source_revision' => $source->revision, 'payload' => [
                 ...$source->only(['type', 'project_id', 'currency', 'transaction_type', 'supplier_id', 'supplier_name', 'supplier_inn']),
                 'deadline_date' => $source->deadline_date?->toDateString(),
                 'items' => $source->items->map->only(['name', 'description', 'quantity', 'price_per_unit'])->all(),
@@ -65,11 +81,14 @@ class RequestDraftController extends Controller
         return to_route('request-drafts.edit', $draft->id);
     }
 
-    public function store(Request $http)
+    public function store(Request $http, ApprovalRequestCreation $creation)
     {
         $data = $http->validate(['type' => 'sometimes|required|in:approval,supply']);
-        $draft = RequestDraft::create(['id' => (string) Str::uuid(), 'user_id' => $http->user()->id, 'payload' => [
-            'type' => $data['type'] ?? 'approval', 'project_id' => '', 'currency' => 'UZS', 'transaction_type' => 'bank',
+        $projects = $creation->projects($http->user());
+        $projectId = $projects->count() === 1 ? $projects->first()?->id : null;
+
+        $draft = app(RequestDraftLimits::class)->create(['id' => (string) Str::uuid(), 'user_id' => $http->user()->id, 'payload' => [
+            'type' => $data['type'] ?? 'approval', 'project_id' => $projectId ?? '', 'currency' => 'UZS', 'transaction_type' => 'bank',
             'supplier_id' => '', 'supplier_name' => '', 'supplier_inn' => '', 'deadline_date' => '',
             'items' => [['name' => '', 'description' => '', 'quantity' => '1', 'price_per_unit' => '']], 'approvers' => [], 'tranches' => [],
         ]]);
@@ -92,13 +111,40 @@ class RequestDraftController extends Controller
             return app(ManagementDraftController::class)->edit($http, $id);
         }
         $projects = $creation->projects($http->user());
+        $projectId = (int) ($draft->payload['project_id'] ?? 0);
+        $selectedProject = $projects->firstWhere('id', $projectId);
+        $supplierId = $draft->payload['supplier_id'] ?? null;
+        $supplierId = is_int($supplierId) || is_string($supplierId)
+            ? (filter_var($supplierId, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) ?: 0)
+            : 0;
 
         return Inertia::render('RequestDrafts/Edit', [
             'draft' => $this->present($draft), 'projects' => $projects->map->only(['id', 'name']),
-            'approversByProject' => $projects->mapWithKeys(fn ($p) => [$p->id => $creation->approvers($p->id, $http->user()->id)->map->only(['id', 'full_name', 'title'])]),
-            'supplyApproversByProject' => $projects->mapWithKeys(fn ($p) => [$p->id => $creation->supplyApprovers($p->id, $http->user()->id)->map->only(['id', 'full_name', 'title'])]),
-            'suppliers' => Supplier::where('is_active', true)->orderBy('name')->get(['id', 'name', 'inn']),
+            'approversByProject' => $selectedProject ? [$projectId => $creation->approvers($projectId, $http->user()->id)->map->only(['id', 'full_name', 'title'])] : (object) [],
+            'supplyApproversByProject' => $selectedProject ? [$projectId => $creation->supplyApprovers($projectId, $http->user()->id)->map->only(['id', 'full_name', 'title'])] : (object) [],
+            'suppliers' => Supplier::where('is_active', true)->whereKey($supplierId)->get(['id', 'name', 'inn']),
         ]);
+    }
+
+    public function suppliers(Request $http, string $id)
+    {
+        $this->owned($http, $id);
+        $data = $http->validate(['q' => 'nullable|string|max:255']);
+        $suppliers = app(\App\Services\SupplierDirectory::class)->search($data['q'] ?? null, 20);
+
+        return response()->json(['options' => $suppliers])->header('Cache-Control', 'no-store, private');
+    }
+
+    public function projectOptions(Request $http, string $id, ApprovalRequestCreation $creation)
+    {
+        $this->owned($http, $id);
+        $data = $http->validate(['project_id' => ['required', 'integer', \Illuminate\Validation\Rule::in($creation->projects($http->user())->pluck('id')->all())]]);
+        $projectId = (int) $data['project_id'];
+
+        return response()->json(['options' => [
+            'approvers' => $creation->approvers($projectId, $http->user()->id)->map->only(['id', 'full_name', 'title'])->values(),
+            'supplyChain' => $creation->supplyApprovers($projectId, $http->user()->id)->map->only(['id', 'full_name', 'title'])->values(),
+        ]])->header('Cache-Control', 'no-store, private');
     }
 
     public function update(Request $http, string $id)
@@ -118,30 +164,31 @@ class RequestDraftController extends Controller
 
     public function upload(Request $http, string $id)
     {
-        $http->validate(['version' => 'required|integer|min:1', 'file' => 'required|file|max:15360|mimes:pdf,jpg,jpeg,png,doc,docx,xls,xlsx']);
-        $path = null;
+        $http->validate(['version' => 'required|integer|min:1', 'file' => 'required|file|max:'.RequestAttachment::MAX_KILOBYTES.'|mimes:pdf,jpg,jpeg,png,doc,docx,xls,xlsx,csv,txt,ods']);
+        $upload = new \App\Support\StoredUpload;
         try {
-            return DB::transaction(function () use ($http, $id, &$path) {
+            return DB::transaction(function () use ($http, $id, $upload) {
                 $draft = $this->locked($http, $id);
-                abort_if($draft->files()->count() >= 20, 422, 'Не больше 20 вложений.');
+                abort_if($draft->files()->count() >= RequestAttachment::MAX_FILES, 422, 'Не больше '.RequestAttachment::MAX_FILES.' вложений.');
                 $file = $http->file('file');
+                app(RequestDraftLimits::class)->assertStorage($draft->user_id, (int) $file->getSize());
                 try {
-                    $path = $file->store('attachments/drafts/'.$draft->id, 'local');
-                    if (! $path || ! Storage::disk('local')->exists($path)) {
+                    $upload->path = $file->store('attachments/drafts/'.$draft->id, 'local');
+                    if (! $upload->path || ! Storage::disk('local')->exists($upload->path)) {
                         throw \League\Flysystem\UnableToWriteFile::atLocation('attachments/drafts/'.$draft->id);
                     }
                 } catch (\League\Flysystem\FilesystemException) {
                     Log::warning('Draft attachment storage failed', ['draft_id' => $draft->id]);
                     abort(503, 'Не удалось сохранить вложение. Повторите загрузку. Если ошибка повторится, обратитесь к администратору.');
                 }
-                $draft->files()->create(['name' => mb_substr(basename($file->getClientOriginalName()), 0, 200), 'path' => $path, 'file_type' => $file->extension()]);
+                $uploaded = $draft->files()->create(['name' => mb_substr(basename($file->getClientOriginalName()), 0, 200), 'path' => $upload->path, 'file_type' => $file->extension()]);
                 $draft->update(['version' => $draft->version + 1]);
 
-                return response()->json($this->present($draft));
+                return response()->json($this->present($draft) + ['uploaded_file_id' => $uploaded->id]);
             });
         } catch (\Throwable $e) {
-            if ($path) {
-                Storage::disk('local')->delete($path);
+            if ($upload->path) {
+                Storage::disk('local')->delete($upload->path);
             }
             throw $e;
         }
@@ -154,8 +201,13 @@ class RequestDraftController extends Controller
             $file = $draft->files()->findOrFail($fileId);
             $path = $file->path;
             $file->delete();
-            $draft->update(['version' => $draft->version + 1]);
-            $this->deleteUnreferencedFiles([$path]);
+            $changes = ['version' => $draft->version + 1];
+            if (($draft->payload['type'] ?? null) === 'management_document'
+                && (int) ($draft->payload['source_file_id'] ?? 0) === $fileId) {
+                $changes['payload'] = array_replace($draft->payload, ['source_file_id' => null]);
+            }
+            $draft->update($changes);
+            app(\App\Services\DraftFileCleanup::class)->afterCommit([$path]);
 
             return response()->json($this->present($draft));
         });
@@ -172,22 +224,54 @@ class RequestDraftController extends Controller
     {
         $file = $this->owned($http, $id)->files()->findOrFail($fileId);
         abort_unless($file->file_type === 'pdf', 422);
+        $temporary = null;
         try {
-            $result = $import->analyze(Storage::disk('local')->path($file->path), $creation->projects($http->user()));
+            $disk = Storage::disk('local');
+            $path = $file->path && $disk->exists($file->path) ? $disk->path($file->path) : null;
+            if ($path === null && $file->telegram_file_id) {
+                $path = $temporary = app(\App\Services\TelegramFileCache::class)->temporaryCopy($file->telegram_file_id);
+            }
+            if ($path === null) {
+                throw new \RuntimeException('PDF attachment is missing.');
+            }
+            $result = $import->analyze($path, $creation->projects($http->user()));
         } catch (\Throwable) {
             return response()->json(['message' => 'Не удалось прочитать PDF. Файл сохранён; заполните поля вручную.'], 422);
+        } finally {
+            if ($temporary !== null && is_file($temporary)) {
+                unlink($temporary);
+            }
         }
         $parsed = $result['parsed'];
         $match = $result['match'];
 
         return response()->json(['suggestion' => [
-            'project_id' => $match['project']?->id ?? null,
+            'project_id' => $match['project']->id ?? null,
             'supplier_name' => $match['supplier_party']['name'] ?? null,
             'supplier_inn' => $match['supplier_party']['inn'] ?? null,
             'currency' => $parsed->currency,
             'amount' => $parsed->suggestedPaymentAmount ?? $parsed->totalAmount,
             'name' => trim(($parsed->documentType ?? 'Оплата по PDF').' '.($parsed->documentNumber ?? '')),
         ], 'message' => 'Проверьте распознанные данные. Импорт заменит позиции одной суммой из документа.']);
+    }
+
+    public function importItems(Request $http, string $id, int $fileId, \App\Services\RequestItemsTable $import)
+    {
+        $http->validate(['version' => 'required|integer|min:1']);
+        $draft = $this->owned($http, $id);
+        abort_if($draft->submitted_request_id || $draft->version !== $http->integer('version'), 409, 'Черновик изменён. Обновите данные.');
+        $file = $draft->files()->findOrFail($fileId);
+        abort_unless($file->path && Storage::disk('local')->exists($file->path), 422, 'Загрузите таблицу файлом перед импортом.');
+        try {
+            $items = $import->parse(Storage::disk('local')->path($file->path), $file->name, ($draft->payload['type'] ?? '') === 'supply');
+        } catch (\Illuminate\Validation\ValidationException $error) {
+            throw $error;
+        } catch (\Throwable $error) {
+            Log::warning('request.items_import_failed', ['exception_type' => $error::class, 'draft_id' => $id]);
+            throw \Illuminate\Validation\ValidationException::withMessages(['file' => 'Не удалось прочитать таблицу. Проверьте формат и заголовки.']);
+        }
+
+        return response()->json(['items' => $items]);
     }
 
     public function submit(Request $http, string $id, ApprovalRequestCreation $creation)
@@ -197,6 +281,8 @@ class RequestDraftController extends Controller
             app(\App\Services\ApprovalParticipantPolicy::class)->lockWorkflow();
             $draft = RequestDraft::where('user_id', $http->user()->id)->lockForUpdate()->findOrFail($id);
             if ($draft->submitted_request_id) {
+                abort_unless(ApprovalRequest::whereKey($draft->submitted_request_id)->exists(), 409, 'Заявка из этого черновика удалена.');
+
                 return $draft->submitted_request_id;
             }
             abort_unless($draft->version === (int) $http->input('version'), 409, 'Черновик изменён в другой вкладке. Обновите страницу.');
@@ -218,14 +304,15 @@ class RequestDraftController extends Controller
 
     public function show(Request $http, int $id)
     {
-        ApprovalRequest::where('applicant_id', $http->user()->id)->findOrFail($id);
+        ApprovalRequest::submittedBy($http->user())->findOrFail($id);
 
-        return to_route('requests.detail', $id);
+        // The applicant opened their own request: «К списку» returns to «Мои заявки».
+        return to_route('requests.detail', ['id' => $id, 'back' => route('request-drafts.index', absolute: false)]);
     }
 
     public function submittedFile(Request $http, int $id, int $fileId)
     {
-        $request = ApprovalRequest::where('applicant_id', $http->user()->id)->findOrFail($id);
+        $request = ApprovalRequest::submittedBy($http->user())->findOrFail($id);
         $file = $request->attachments()->findOrFail($fileId);
 
         return app(\App\Services\TelegramFileCache::class)->download($file->file_path, $file->telegram_file_id, $file->display_name);
@@ -235,11 +322,12 @@ class RequestDraftController extends Controller
     {
         $source = ApprovalRequest::where('applicant_id', $http->user()->id)->whereIn('type', ['approval', 'supply'])->with(['items', 'approvals', 'attachments', 'tranches'])->findOrFail($id);
         $draft = DB::transaction(function () use ($source, $http) {
-            $draft = RequestDraft::create(['id' => (string) Str::uuid(), 'user_id' => $http->user()->id, 'source_request_id' => $source->id, 'payload' => [
+            $draft = app(RequestDraftLimits::class)->create(['id' => (string) Str::uuid(), 'user_id' => $http->user()->id, 'source_request_id' => $source->id, 'payload' => [
                 ...$source->only(['type', 'project_id', 'currency', 'transaction_type', 'supplier_id', 'supplier_name', 'supplier_inn']),
                 'deadline_date' => '', 'items' => $source->items->map->only(['name', 'description', 'quantity', 'price_per_unit'])->all(),
                 'approvers' => $source->approvals->sortBy('level')->pluck('approver_id')->values()->all(), 'tranches' => [],
             ]]);
+            app(RequestDraftLimits::class)->assertStorage($draft->user_id, additionalPaths: $source->attachments->pluck('file_path')->all());
             foreach ($source->attachments as $file) {
                 if ($file->telegram_file_id || ($file->file_path && Storage::disk('local')->exists($file->file_path))) {
                     $draft->files()->create(['name' => $file->display_name, 'path' => $file->file_path ?: '',
@@ -260,6 +348,7 @@ class RequestDraftController extends Controller
         }
         $source = ApprovalRequest::where('applicant_id', $draft->user_id)->lockForUpdate()->findOrFail($draft->source_request_id);
         abort_unless($source->revision === $draft->source_revision, 409, 'Исходная версия уже изменилась.');
+        app(RequestDraftLimits::class)->assertStorage($draft->user_id, additionalPaths: $source->attachments->pluck('file_path')->all());
         foreach ($source->attachments as $file) {
             $draft->files()->create(['name' => $file->display_name,
                 'path' => $file->file_path ?: '', 'file_type' => $file->file_type, 'telegram_file_id' => $file->telegram_file_id]);
@@ -271,28 +360,6 @@ class RequestDraftController extends Controller
     private function owned(Request $http, string $id): RequestDraft
     {
         return RequestDraft::where('user_id', $http->user()->id)->findOrFail($id);
-    }
-
-    private function deleteUnreferencedFiles(array $paths): void
-    {
-        DB::afterCommit(function () use ($paths) {
-            foreach (array_unique(array_filter($paths)) as $path) {
-                // Query attachment rows directly: archived rows back the revision history,
-                // and attachments of soft-deleted requests must remain restorable.
-                if (RequestDraftFile::where('path', $path)->exists()
-                    || \App\Models\RequestAttachment::where('file_path', $path)->exists()
-                    || ApprovalRequest::withTrashed()->where('source_docx_path', $path)->exists()) {
-                    continue;
-                }
-                try {
-                    if (! Storage::disk('local')->delete($path)) {
-                        Log::warning('Draft attachment cleanup failed', ['path' => $path]);
-                    }
-                } catch (\League\Flysystem\FilesystemException) {
-                    Log::warning('Draft attachment cleanup failed', ['path' => $path]);
-                }
-            }
-        });
     }
 
     private function locked(Request $http, string $id): RequestDraft

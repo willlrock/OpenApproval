@@ -13,7 +13,7 @@ import zipfile
 
 ROOT_FILES = {
     '.dockerignore', '.editorconfig', '.env.example', '.gitattributes', '.gitignore',
-    '.prettierignore', '.prettierrc', 'LICENSE', 'README.md', 'CONTRIBUTING.md',
+    'playwright.config.mjs', '.prettierignore', '.prettierrc', 'LICENSE', 'README.md', 'CONTRIBUTING.md',
     'SECURITY.md', 'artisan', 'components.json', 'composer.json', 'composer.lock',
     'package.json', 'package-lock.json', 'phpunit.xml', 'pint.json',
     'eslint.config.js', 'tsconfig.json', 'vite.config.ts', 'Dockerfile',
@@ -24,21 +24,26 @@ ROOT_FILES = {
 SOURCE_DIRS = {'app', 'config', 'database', 'docker', 'lang', 'ops', 'resources', 'routes', 'scripts', 'tests'}
 PUBLIC_DOCS = {'docs/self-hosting.md', 'docs/ui-patterns.md'}
 PUBLIC_SCRIPTS = {
-    'atomic-link.py', 'backup.sh', 'build_management_document_template.py',
+    'atomic-link.py', 'backup.sh', 'backup-settings.py', 'build_management_document_template.py',
     'check-release-nginx.py', 'clean_signature.py', 'configure-private-storage.sh',
-    'expand-ubuntu-root.sh', 'github-deploy.sh', 'init-local-env.mjs',
+    'ensure-app-key.php', 'expand-ubuntu-root.sh', 'init-local-env.mjs',
+    'install-node-repository.sh',
     'install-production-services.sh', 'online-backup.py', 'operations-common.sh',
     'prepare-production.php', 'production-backup.sh', 'release-health.php',
     'restore.sh', 'export-public-source.py', 'public-release-ci.yml',
 }
 PUBLIC_DEPLOYMENT_TESTS = {
     'backup-restore-test.sh', 'deploy-test.sh', 'expand-storage-test.sh',
-    'github-deploy-test.sh', 'participant-deactivation-race.php',
+    'participant-deactivation-race.php',
     'production-configuration-test.php', 'test_release_operations.py',
     'test_public_source_export.py',
 }
 PRIVATE_PATHS = {
     'scripts/offsite-backup.py',
+    'scripts/github-deploy.sh',
+    'tests/Deployment/github-deploy-test.sh',
+    'resources/images/teg-logo.png',
+    'tests/storage-ssh-fingerprint.test.mjs',
     'tests/Deployment/test_offsite_backup.py',
     'ops/teg-approval-offsite-backup.service',
 }
@@ -49,6 +54,16 @@ SOURCE_SUFFIXES = {'.php', '.ts', '.js', '.mjs', '.vue', '.css', '.json', '.xml'
                    '.timer', '.svg', '.png', '.jpg', '.jpeg', '.ico', '.docx'}
 # Exact synthetic tokens in redaction regression tests; all other tokens block export.
 TEST_TOKEN_HASHES = {
+    'tests/Feature/TelegramDeploymentSettingsTest.php': {
+        'd02cb897662bc1d37d0c41c61342b5cede420451f3cd4f6155aef0a3ff8bb6be',
+        '26241ad8ec8cd1bd14d7061e7e13ac9038a612cad4301e8d5ab17689cd3e6474',
+        'ee8038794035f243737c1fe9888ee2c40f519b21b8c8c8e8e82f6079b42584bb',
+        '88f385fa86b73e7ec8d77817630d0c0619b42efb6fdd5ca526ed6d0b8965041e',
+        '7088adbd5f2965fddb3ff860db26b0b74b2306f070b228a92cc63c59b7c4e29f',
+    },
+    'tests/Feature/TelegramSettingsTest.php': {
+        '238c981729b4ccd5162afb8e76689aec7c979b660ee60c39c4ed01a71023c926',
+    },
     'tests/Unit/ObservabilityTest.php': {'a46caf047260b459be92e01c4172eda84327053ba205b54405ddae03fd4985dd'},
     'tests/Unit/SystemLogReaderTest.php': {'08b9ecd2830bb0e0f48e7ac405abbad5c77eb8974c3ecfda3e57540e47e20ea1'},
     'tests/Feature/TelegramBroadcastTest.php': {'a7d6bbc051c3cc8ea7467e8cd7dda9ed019dcd6158c304b97582eaef5875d4ae'},
@@ -72,7 +87,10 @@ def included(name):
     if path.parts[0] == 'scripts':
         return len(path.parts) == 2 and path.name in PUBLIC_SCRIPTS
     if path.parts[0] == 'ops':
-        return name in {'ops/supervisor.conf', 'ops/online-migrations.json'}
+        return name in {
+            'ops/supervisor.conf', 'ops/online-migrations.json',
+            'ops/teg-approval-backup.service', 'ops/teg-approval-backup.timer',
+        }
     if path.parts[:2] == ('tests', 'Deployment'):
         return len(path.parts) == 3 and path.name in PUBLIC_DEPLOYMENT_TESTS
     if name in ROOT_FILES | PUBLIC_DOCS | PUBLIC_ASSETS:

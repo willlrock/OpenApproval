@@ -27,6 +27,48 @@ const labels = load('../resources/js/lib/requestLabels.ts');
 const presentation = load('../resources/js/lib/requestPresentation.ts', {
     '@/lib/requestLabels': labels,
 });
+const { recommendDepartments, departmentRecommendationStatus } = load(
+    '../resources/js/lib/departmentRecommendations.ts',
+    { '@/lib/formatCount': load('../resources/js/lib/formatCount.ts') },
+);
+
+test('department recommendations depend on role and selected projects, preserving other options', () => {
+    const departments = [
+        { id: 1, project_id: null, name: 'Финансовый отдел' },
+        { id: 2, project_id: 10, name: 'Архив' },
+        { id: 3, project_id: 10, name: '  ФИНАНСОВЫЙ   ОТДЕЛ  ' },
+        { id: 4, project_id: 20, name: 'Отдел финансов' },
+        { id: 5, project_id: 20, name: 'Отдел снабжения' },
+        { id: 6, project_id: 20, name: 'Казначейство' },
+        { id: 7, project_id: 30, name: 'Бухгалтерия' },
+    ];
+    const recommendations = (projects, role) =>
+        recommendDepartments(departments, projects, role);
+    const recommendedIds = (projects, role) =>
+        recommendations(projects, role)
+            .filter((department) => department.recommended)
+            .map((department) => department.id);
+    const accountant = recommendations([10, 20], 'accountant');
+
+    assert.deepEqual(
+        accountant.map(({ id }) => id),
+        [3, 4, 1, 2, 5, 6, 7],
+    );
+    assert.equal(
+        departmentRecommendationStatus(accountant),
+        '2 рекомендованных отдела',
+    );
+    assert.deepEqual(recommendedIds([], 'accountant'), []);
+    assert.deepEqual(recommendedIds([20], 'accountant'), [4]);
+    assert.deepEqual(recommendedIds([20], 'treasurer'), [4, 6]);
+    assert.deepEqual(recommendedIds([20], 'supplier'), [5]);
+    assert.deepEqual(recommendedIds([20], 'requester'), []);
+    assert.deepEqual(
+        departments.map(({ id }) => id),
+        [1, 2, 3, 4, 5, 6, 7],
+    );
+});
+
 test('money keeps two decimal places and distinguishes zero from an unknown amount', () => {
     assert.equal(
         presentation.formatMoney('12345678.50'),

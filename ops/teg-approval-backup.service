@@ -1,0 +1,10 @@
+[Unit]
+Description=Consistent backup of TEG Approval PostgreSQL and private documents
+After=postgresql.service supervisor.service
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=/etc/teg-approval-backup.env
+ExecStart=/bin/bash /var/www/teg-approval-bot/scripts/production-backup.sh --scheduled-daily
+TimeoutStartSec=30min

@@ -10,8 +10,7 @@ class PaymentRequestPdfImportService
         private readonly PdfTextExtractor $extractor,
         private readonly PaymentRequestPdfParser $parser,
         private readonly PaymentRequestPdfMatcher $matcher,
-    ) {
-    }
+    ) {}
 
     public function analyze(string $path, Collection $projects): array
     {

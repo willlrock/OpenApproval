@@ -4,6 +4,9 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
 
+/**
+ * @property bool $revision_files_initialized
+ */
 class RequestDraft extends Model
 {
     public $incrementing = false;
@@ -14,7 +17,8 @@ class RequestDraft extends Model
 
     protected $casts = ['revision_files_initialized' => 'boolean', 'payload' => 'array', 'version' => 'integer', 'is_revision' => 'boolean', 'source_revision' => 'integer', 'preview_version' => 'integer'];
 
-    public function files()
+    /** @return \Illuminate\Database\Eloquent\Relations\HasMany<RequestDraftFile, $this> */
+    public function files(): \Illuminate\Database\Eloquent\Relations\HasMany
     {
         return $this->hasMany(RequestDraftFile::class);
     }

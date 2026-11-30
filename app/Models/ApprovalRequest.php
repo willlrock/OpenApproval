@@ -2,9 +2,15 @@
 
 namespace App\Models;
 
+use App\Services\ApprovalParticipantPolicy;
+use App\Support\RequestStatus;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\SoftDeletes;
 
+/**
+ * @property int $revision
+ */
 class ApprovalRequest extends Model
 {
     // Удаление заявки обратимо: строка скрывается из всех выборок, но
@@ -13,6 +19,35 @@ class ApprovalRequest extends Model
     use SoftDeletes;
 
     protected $attributes = ['revision' => 1];
+
+    /** Include the original author after supply transfers to its financial owner. */
+    public function scopeSubmittedBy(Builder $query, User $user): Builder
+    {
+        return $query->where(fn (Builder $q) => $q->where('applicant_id', $user->id)
+            ->orWhere('supply_applicant_id', $user->id));
+    }
+
+    /** Current decisions only; used by the inbox, overview and navigation count. */
+    /**
+     * @template TModel of \Illuminate\Database\Eloquent\Model
+     *
+     * @param  \Illuminate\Database\Eloquent\Builder<TModel>  $query
+     * @return \Illuminate\Database\Eloquent\Builder<TModel>
+     */
+    public function scopeAwaitingDecisionBy(Builder $query, User $user): Builder
+    {
+        if (! $user->isApproved() || ! $user->hasRole(ApprovalParticipantPolicy::ROLES)) {
+            return $query->whereRaw('1 = 0');
+        }
+
+        return $query->where('status', RequestStatus::PENDING_APPROVAL)
+            ->whereIn('project_id', $user->projects()->where('projects.is_active', true)->select('projects.id'))
+            ->where('applicant_id', '!=', $user->id)
+            ->where(fn ($q) => $q->whereNull('supply_applicant_id')->orWhere('supply_applicant_id', '!=', $user->id))
+            ->when($user->signature_path === null, fn ($q) => $q->where('type', '!=', 'management_document'))
+            ->whereHas('approvals', fn ($q) => $q->where('approver_id', $user->id)
+                ->where('status', 'pending')->whereColumn('level', 'approval_requests.expected_approval_level'));
+    }
 
     protected $fillable = [
         'submission_key',
@@ -81,58 +116,117 @@ class ApprovalRequest extends Model
         'effective_date' => 'date',
     ];
 
-    public function scopeSearch(\Illuminate\Database\Eloquent\Builder $query, string $search, array $columns = ['name']): \Illuminate\Database\Eloquent\Builder
-    {
+    /**
+     * @template TModel of \Illuminate\Database\Eloquent\Model
+     *
+     * @param  \Illuminate\Database\Eloquent\Builder<TModel>  $query
+     * @return \Illuminate\Database\Eloquent\Builder<TModel>
+     */
+    public function scopeSearch(
+        \Illuminate\Database\Eloquent\Builder $query,
+        string $search,
+        array $columns = ['name'],
+        bool $includeApplicant = false,
+    ): \Illuminate\Database\Eloquent\Builder {
         $search = trim($search);
         if ($search === '') {
             return $query;
         }
         // PostgreSQL rejects text and overflowing values compared with bigint IDs.
-        $digits = preg_match('/^#?([0-9]+)$/D', $search, $matches) ? ltrim($matches[1], '0') : '';
+        $isIdSearch = preg_match('/^#?([0-9]+)$/D', $search, $matches) === 1;
+        $digits = $isIdSearch ? ltrim($matches[1], '0') : '';
         $id = $digits !== '' && (strlen($digits) < 19 || (strlen($digits) === 19 && strcmp($digits, '9223372036854775807') <= 0))
             ? $digits : null;
 
-        return $query->where(function ($nested) use ($search, $columns, $id) {
+        return $query->where(function ($nested) use ($search, $columns, $id, $isIdSearch, $includeApplicant) {
             foreach ($columns as $column) {
                 $nested->orWhereLike($this->qualifyColumn($column), '%'.$search.'%');
             }
             if ($id !== null) {
                 $nested->orWhere($this->qualifyColumn('id'), $id);
             }
+            if ($includeApplicant && ! $isIdSearch) {
+                $applicants = User::query()->select('id');
+                $applicants->search($search);
+                $nested->orWhereIn($this->qualifyColumn('applicant_id'), $applicants);
+            }
         });
     }
 
+    /**
+     * @template TModel of \Illuminate\Database\Eloquent\Model
+     *
+     * @param  \Illuminate\Database\Eloquent\Builder<TModel>  $query
+     * @return \Illuminate\Database\Eloquent\Builder<TModel>
+     */
     public function scopeFinancial($query)
     {
-        return $query->whereIn('status', ['approved', 'paid'])->where('type', '!=', 'management_document');
+        return $query->whereIn('status', RequestStatus::FINANCIAL)->where('type', '!=', 'management_document');
     }
 
+    /**
+     * @template TModel of \Illuminate\Database\Eloquent\Model
+     *
+     * @param  \Illuminate\Database\Eloquent\Builder<TModel>  $query
+     * @return \Illuminate\Database\Eloquent\Builder<TModel>
+     */
     public function scopeAwaitingDelivery($query)
     {
-        return $query->financial()->whereNotNull('deadline_from_supplier')->whereNull('factual_delivery_date');
+        return $this->scopeFinancial($query)->whereNotNull('deadline_from_supplier')->whereNull('factual_delivery_date');
     }
 
+    /**
+     * @template TModel of \Illuminate\Database\Eloquent\Model
+     *
+     * @param  \Illuminate\Database\Eloquent\Builder<TModel>  $query
+     * @return \Illuminate\Database\Eloquent\Builder<TModel>
+     */
     public function scopeOverdueSupply($query)
     {
-        return $query->awaitingDelivery()->whereDate('deadline_from_supplier', '<', today());
+        return $this->scopeAwaitingDelivery($query)->whereDate('deadline_from_supplier', '<', today());
     }
 
+    /**
+     * @template TModel of \Illuminate\Database\Eloquent\Model
+     *
+     * @param  \Illuminate\Database\Eloquent\Builder<TModel>  $query
+     * @return \Illuminate\Database\Eloquent\Builder<TModel>
+     */
     public function scopeUnscheduledPayment($query)
     {
-        return $query->financial()->where('status', 'approved')->doesntHave('tranches');
+        return $this->scopeFinancial($query)->where('status', RequestStatus::APPROVED)->doesntHave('tranches');
     }
 
-    public function scopeOverduePayment($query)
+    /**
+     * @template TModel of \Illuminate\Database\Eloquent\Model
+     *
+     * @param  \Illuminate\Database\Eloquent\Builder<TModel>  $query
+     * @return \Illuminate\Database\Eloquent\Builder<TModel>
+     */
+    public function scopeOverduePayment($query, bool $includeRejected = false)
     {
-        return $query->financial()->where('status', 'approved')->where(function ($q) {
-            $q->whereHas('tranches', fn ($t) => $t->overdue())
+        return $this->scopeFinancial($query)->where('status', RequestStatus::APPROVED)->where(function ($q) use ($includeRejected) {
+            $q->whereHas('tranches', fn ($tranches) => (new RequestTranche)->scopeOverdue($tranches)
+                ->unless($includeRejected, fn ($active) => $active->where('request_tranches.status', 'pending')))
                 ->orWhere(fn ($r) => $r->doesntHave('tranches')->whereDate('deadline_date', '<', today()));
         });
     }
 
+    public function scopePaymentRejected(Builder $query): Builder
+    {
+        return $this->scopeFinancial($query)->where('status', RequestStatus::APPROVED)
+            ->whereHas('tranches', fn ($tranches) => $tranches->where('status', 'failed'));
+    }
+
+    /**
+     * @template TModel of \Illuminate\Database\Eloquent\Model
+     *
+     * @param  \Illuminate\Database\Eloquent\Builder<TModel>  $query
+     * @return \Illuminate\Database\Eloquent\Builder<TModel>
+     */
     public function scopeStuckInApproval($query)
     {
-        return $query->whereHas('approvals', fn ($a) => $a->stuck());
+        return $query->whereHas('approvals', fn ($a) => (new RequestApproval)->scopeStuck($a));
     }
 
     public function isManagementDocument(): bool
@@ -140,42 +234,50 @@ class ApprovalRequest extends Model
         return $this->type === 'management_document';
     }
 
-    public function project()
+    /** @return \Illuminate\Database\Eloquent\Relations\BelongsTo<Project, $this> */
+    public function project(): \Illuminate\Database\Eloquent\Relations\BelongsTo
     {
         return $this->belongsTo(Project::class);
     }
 
-    public function applicant()
+    /** @return \Illuminate\Database\Eloquent\Relations\BelongsTo<User, $this> */
+    public function applicant(): \Illuminate\Database\Eloquent\Relations\BelongsTo
     {
         return $this->belongsTo(User::class, 'applicant_id');
     }
 
-    public function supplyApplicant()
+    /** @return \Illuminate\Database\Eloquent\Relations\BelongsTo<User, $this> */
+    public function supplyApplicant(): \Illuminate\Database\Eloquent\Relations\BelongsTo
     {
         return $this->belongsTo(User::class, 'supply_applicant_id');
     }
 
-    public function approvals()
+    /** @return \Illuminate\Database\Eloquent\Relations\HasMany<RequestApproval, $this> */
+    public function approvals(): \Illuminate\Database\Eloquent\Relations\HasMany
     {
         return $this->hasMany(RequestApproval::class);
     }
 
-    public function attachments()
+    /** @return \Illuminate\Database\Eloquent\Relations\HasMany<RequestAttachment, $this> */
+    public function attachments(): \Illuminate\Database\Eloquent\Relations\HasMany
     {
         return $this->hasMany(RequestAttachment::class)->whereNull('archived_at');
     }
 
-    public function items()
+    /** @return \Illuminate\Database\Eloquent\Relations\HasMany<RequestItem, $this> */
+    public function items(): \Illuminate\Database\Eloquent\Relations\HasMany
     {
         return $this->hasMany(RequestItem::class);
     }
 
-    public function tranches()
+    /** @return \Illuminate\Database\Eloquent\Relations\HasMany<RequestTranche, $this> */
+    public function tranches(): \Illuminate\Database\Eloquent\Relations\HasMany
     {
         return $this->hasMany(RequestTranche::class);
     }
 
-    public function supplier()
+    /** @return \Illuminate\Database\Eloquent\Relations\BelongsTo<Supplier, $this> */
+    public function supplier(): \Illuminate\Database\Eloquent\Relations\BelongsTo
     {
         return $this->belongsTo(Supplier::class);
     }

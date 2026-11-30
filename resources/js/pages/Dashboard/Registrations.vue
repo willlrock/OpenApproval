@@ -9,11 +9,13 @@ import {
     PenTool,
     Phone,
 } from 'lucide-vue-next';
-import { ref, watch, computed, onBeforeUnmount } from 'vue';
+import { ref, watch, computed, nextTick, onBeforeUnmount } from 'vue';
 import ActionButton from '@/components/patterns/ActionButton.vue';
 import AppPage from '@/components/patterns/AppPage.vue';
+import FormChoiceGroup from '@/components/patterns/FormChoiceGroup.vue';
 import FormDialog from '@/components/patterns/FormDialog.vue';
 import FormField from '@/components/patterns/FormField.vue';
+import ListPagination from '@/components/patterns/ListPagination.vue';
 import PageHeader from '@/components/patterns/PageHeader.vue';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -35,27 +37,33 @@ import {
     SelectValue,
 } from '@/components/ui/select';
 import AppLayout from '@/layouts/AppLayout.vue';
-import type { BreadcrumbItem } from '@/types';
+import {
+    departmentRecommendationStatus,
+    recommendDepartments,
+} from '@/lib/departmentRecommendations';
+import { registrations as registrationsRoute } from '@/routes';
+import {
+    approve as registrationApproveRoute,
+    reject as registrationRejectRoute,
+} from '@/routes/registrations';
+import { update as userNameRoute } from '@/routes/users/name';
+import type { BreadcrumbItem, PaginatedData } from '@/types';
 
 interface RegUser {
     id: number;
     telegram_id: string;
     full_name: string | null;
+    title: string | null;
+    registration_token: string | null;
+    rejection_reason: string | null;
     username: string | null;
     phone: string | null;
     department: string | null;
     department_label: string | null;
     account_status: string;
+    can_edit_name: boolean;
     signature_url: string | null;
     created_at: string | null;
-}
-
-interface PaginatedData<T> {
-    data: T[];
-    current_page: number;
-    last_page: number;
-    total: number;
-    links: { url: string | null; label: string; active: boolean }[];
 }
 
 const props = defineProps<{
@@ -67,14 +75,19 @@ const props = defineProps<{
         rejectedCount: number;
         newCount: number;
     };
-    roles: any[];
-    projects: any[];
-    departments: any[];
+    roles: { id: number; name: string }[];
+    projects: { id: number; name: string }[];
+    departments: {
+        id: number;
+        name: string;
+        project_id: number | null;
+        project?: { name: string } | null;
+    }[];
+    rejectionReasons: Record<string, string>;
 }>();
 
 const breadcrumbs: BreadcrumbItem[] = [
-    { title: 'Обзор', href: '/dashboard' },
-    { title: 'Запросы доступа', href: '/dashboard/registrations' },
+    { title: 'Запросы доступа', href: registrationsRoute().url },
 ];
 
 const search = ref(props.filters.search ?? '');
@@ -82,7 +95,20 @@ const statusFilter = ref(props.filters.status ?? 'pending');
 const previewUser = ref<RegUser | null>(null);
 const previewOpen = ref(false);
 const errors = ref<Record<string, string>>({});
-const processing = ref<'approve' | 'reject' | null>(null);
+const processing = ref<'name' | 'approve' | 'reject' | null>(null);
+const choosingRejection = ref(false);
+const rejectionReason = ref('');
+const rejectionChoices = ref<{ focusLegend: () => void } | null>(null);
+const rejectionOptions = computed(() =>
+    Object.entries(props.rejectionReasons).map(([value, label]) => ({
+        value,
+        label,
+    })),
+);
+const fullName = ref('');
+const nameChanged = computed(
+    () => fullName.value.trim() !== (previewUser.value?.full_name ?? '').trim(),
+);
 
 const approvalForm = ref({
     role_id: '',
@@ -94,6 +120,7 @@ const approvalForm = ref({
 let searchTimeout: ReturnType<typeof setTimeout>;
 onBeforeUnmount(() => clearTimeout(searchTimeout));
 const activationHint = computed(() => {
+    if (nameChanged.value) return 'Сначала сохраните изменения ФИО.';
     if (!approvalForm.value.role_id) return 'Выберите роль пользователя.';
     if (!approvalForm.value.project_ids.length)
         return 'Выберите хотя бы один проект.';
@@ -112,7 +139,7 @@ function applyFilters() {
     const params: Record<string, string> = {};
     if (search.value) params.search = search.value;
     if (statusFilter.value) params.status = statusFilter.value;
-    router.get('/dashboard/registrations', params, {
+    router.get(registrationsRoute().url, params, {
         preserveState: true,
         replace: true,
     });
@@ -128,26 +155,64 @@ watch(statusFilter, applyFilters);
 function openPreview(user: RegUser) {
     if (processing.value) return;
     errors.value = {};
+    choosingRejection.value = false;
+    rejectionReason.value = '';
     previewUser.value = user;
+    fullName.value = user.full_name ?? '';
     previewOpen.value = true;
     // Reset form
     approvalForm.value = {
         role_id: '',
-        title: '',
+        title: user.title ?? '',
         project_ids: [],
         department_ids: [],
     };
 }
 
-function approve(id: number) {
+function saveName() {
+    const user = previewUser.value;
+    if (!user?.can_edit_name || processing.value || !nameChanged.value) return;
+    processing.value = 'name';
+    errors.value = {};
+
+    router.patch(
+        userNameRoute(user.id).url,
+        { full_name: fullName.value.trim() },
+        {
+            preserveScroll: true,
+            onSuccess: () => {
+                const updated = props.users.data.find(
+                    ({ id }) => id === user.id,
+                );
+                if (updated) {
+                    previewUser.value = updated;
+                    fullName.value = updated.full_name ?? '';
+                } else {
+                    previewOpen.value = false;
+                }
+            },
+            onError: (e) => {
+                processing.value = null;
+                errors.value = e;
+            },
+            onFinish: () => {
+                processing.value = null;
+            },
+        },
+    );
+}
+
+function approve(user: RegUser) {
     if (processing.value || activationHint.value) return;
     processing.value = 'approve';
     errors.value = {};
     router.post(
-        `/dashboard/registrations/${id}/approve`,
+        registrationApproveRoute(user.id).url,
         {
             ...approvalForm.value,
             role_id: Number(approvalForm.value.role_id),
+            expected_status: user.account_status,
+            registration_token: user.registration_token,
         },
         {
             preserveState: true,
@@ -165,15 +230,32 @@ function approve(id: number) {
     );
 }
 
-function reject(id: number) {
-    if (processing.value) return;
-    if (!confirm('Вы уверены, что хотите отклонить эту заявку?')) return;
+async function showRejectionReasons() {
+    choosingRejection.value = true;
+    rejectionReason.value = '';
+    errors.value = {};
+    await nextTick();
+    rejectionChoices.value?.focusLegend();
+}
+
+async function backToRegistration() {
+    choosingRejection.value = false;
+    errors.value = {};
+    await nextTick();
+    document.getElementById('registration-open-rejection')?.focus();
+}
+
+function reject(user: RegUser) {
+    if (processing.value || !rejectionReason.value) return;
     processing.value = 'reject';
     errors.value = {};
 
     router.post(
-        `/dashboard/registrations/${id}/reject`,
-        {},
+        registrationRejectRoute(user.id).url,
+        {
+            reason: rejectionReason.value,
+            registration_token: user.registration_token,
+        },
         {
             preserveState: true,
             onSuccess: () => {
@@ -196,8 +278,19 @@ const availableDepartments = computed(() => {
     }
     return props.departments.filter(
         (d) =>
-            approvalForm.value.project_ids.includes(d.project_id) ||
-            d.project_id === null,
+            d.project_id === null ||
+            approvalForm.value.project_ids.includes(d.project_id),
+    );
+});
+
+const approvalDepartments = computed(() => {
+    const { role_id, project_ids } = approvalForm.value;
+    const role = props.roles.find((option) => String(option.id) === role_id);
+
+    return recommendDepartments(
+        availableDepartments.value,
+        project_ids,
+        role?.name ?? '',
     );
 });
 
@@ -361,20 +454,21 @@ function toggleDepartment(id: number) {
                             class="relative min-w-0 flex-1 basis-full sm:basis-60"
                         >
                             <Search
-                                class="absolute top-2.5 left-2.5 h-4 w-4 text-muted-foreground"
+                                class="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground"
+                                aria-hidden="true"
                             />
                             <Input
                                 aria-label="Поиск по имени или телефону"
                                 v-model="search"
                                 @input="onSearchInput"
-                                placeholder="Поиск по ФИО, телефону..."
-                                class="h-9 pl-9"
+                                placeholder="Поиск по ФИО или телефону"
+                                class="h-11 pl-9"
                             />
                         </div>
                         <Select v-model="statusFilter">
                             <SelectTrigger
                                 aria-label="Статус регистрации"
-                                class="h-11 w-full sm:w-44"
+                                class="min-h-11 w-full sm:w-44"
                             >
                                 <SelectValue placeholder="Статус" />
                             </SelectTrigger>
@@ -445,18 +539,17 @@ function toggleDepartment(id: number) {
                         <div class="mb-5 flex flex-wrap gap-2">
                             <div
                                 v-if="user.signature_url"
-                                class="inline-flex items-center gap-1 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:bg-emerald-500/10"
+                                class="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:bg-emerald-950 dark:text-emerald-400"
                             >
-                                <PenTool class="h-3 w-3" /> ПОДПИСЬ
+                                <PenTool class="size-3" aria-hidden="true" />
+                                Подпись загружена
                             </div>
                         </div>
 
                         <div
                             class="flex items-center justify-between border-t pt-4"
                         >
-                            <span
-                                class="text-[10px] tracking-wider text-muted-foreground uppercase"
-                            >
+                            <span class="text-xs text-muted-foreground">
                                 {{ user.created_at }}
                             </span>
                             <Button
@@ -487,45 +580,57 @@ function toggleDepartment(id: number) {
             </div>
 
             <!-- Pagination -->
-            <div v-if="users.last_page > 1" class="mt-6 flex justify-center">
-                <nav
-                    aria-label="Страницы запросов доступа"
-                    class="flex flex-wrap items-center justify-center gap-1"
-                >
-                    <template v-for="link in users.links" :key="link.label">
-                        <button
-                            v-if="link.url"
-                            @click="router.get(link.url)"
-                            :disabled="link.active"
-                            :class="[
-                                'min-h-11 min-w-11 rounded-lg px-3 text-sm font-medium transition-colors',
-                                link.active
-                                    ? 'bg-primary text-primary-foreground shadow-md'
-                                    : 'text-muted-foreground hover:bg-accent',
-                            ]"
-                            v-html="link.label"
-                        />
-                    </template>
-                </nav>
-            </div>
+            <ListPagination
+                :paginator="users"
+                label="Страницы запросов доступа"
+            />
         </AppPage>
 
         <!-- Approval / Preview Dialog -->
-        <Dialog v-model:open="previewOpen">
-            <FormDialog :errors="errors" class="sm:max-w-xl">
+        <Dialog
+            :open="previewOpen"
+            @update:open="!processing && (previewOpen = $event)"
+        >
+            <FormDialog
+                :errors="errors"
+                :class="choosingRejection ? 'sm:max-w-md' : 'sm:max-w-xl'"
+            >
                 <template #header
-                    ><DialogHeader>
-                        <DialogTitle class="text-xl"
-                            >Регистрация пользователя</DialogTitle
-                        >
-                        <DialogDescription>
+                    ><DialogHeader
+                        :class="choosingRejection ? 'text-left' : undefined"
+                    >
+                        <DialogTitle class="text-xl">{{
+                            choosingRejection
+                                ? 'Отклонение регистрации'
+                                : 'Регистрация пользователя'
+                        }}</DialogTitle>
+                        <DialogDescription v-if="choosingRejection">
+                            Пользователь получит выбранную причину в Telegram.
+                        </DialogDescription>
+                        <DialogDescription v-else>
                             Проверьте данные и настройте права доступа для
                             активации аккаунта.
                         </DialogDescription>
                     </DialogHeader></template
                 >
 
-                <div v-if="previewUser" class="space-y-6 pt-2">
+                <FormChoiceGroup
+                    v-if="previewUser && choosingRejection"
+                    ref="rejectionChoices"
+                    v-model="rejectionReason"
+                    name="registration-rejection-reason"
+                    :options="rejectionOptions"
+                    :disabled="!!processing"
+                >
+                    <template #legend>
+                        Причина отказа
+                        <span class="font-normal text-muted-foreground">
+                            · {{ previewUser.full_name || 'Пользователь' }}
+                        </span>
+                    </template>
+                </FormChoiceGroup>
+
+                <div v-else-if="previewUser" class="space-y-6 pt-2">
                     <!-- User Info Card -->
                     <div
                         class="rounded-xl border border-border/50 bg-muted/40 p-4"
@@ -533,45 +638,76 @@ function toggleDepartment(id: number) {
                         <div
                             class="grid grid-cols-1 gap-4 break-words sm:grid-cols-2"
                         >
-                            <div>
-                                <Label
-                                    class="text-[10px] font-bold tracking-widest text-muted-foreground uppercase"
-                                    >ФИО</Label
+                            <form
+                                v-if="previewUser.can_edit_name"
+                                class="space-y-2 sm:col-span-2"
+                                @submit.prevent="saveName"
+                            >
+                                <FormField
+                                    id="registration-full-name"
+                                    label="ФИО"
+                                    :error="errors.full_name"
+                                    v-slot="{ attrs }"
                                 >
+                                    <Input
+                                        v-bind="attrs"
+                                        v-model="fullName"
+                                        autocomplete="name"
+                                        maxlength="255"
+                                        required
+                                        :disabled="!!processing"
+                                        class="min-h-11"
+                                    />
+                                </FormField>
+                                <ActionButton
+                                    type="submit"
+                                    variant="outline"
+                                    :busy="processing === 'name'"
+                                    :disabled="!!processing || !nameChanged"
+                                >
+                                    Сохранить ФИО
+                                </ActionButton>
+                            </form>
+                            <div v-else>
+                                <p class="text-xs text-muted-foreground">ФИО</p>
                                 <p class="text-sm font-medium">
                                     {{ previewUser.full_name || '—' }}
                                 </p>
                             </div>
                             <div>
-                                <Label
-                                    class="text-[10px] font-bold tracking-widest text-muted-foreground uppercase"
-                                    >Телефон</Label
-                                >
+                                <p class="text-xs text-muted-foreground">
+                                    Телефон
+                                </p>
                                 <p class="text-sm font-medium">
                                     {{ previewUser.phone || '—' }}
                                 </p>
                             </div>
                             <div>
-                                <Label
-                                    class="text-[10px] font-bold tracking-widest text-muted-foreground uppercase"
-                                    >Telegram</Label
-                                >
+                                <p class="text-xs text-muted-foreground">
+                                    Telegram
+                                </p>
                                 <p class="text-sm font-medium">
-                                    @{{ previewUser.username || '—' }}
+                                    {{
+                                        previewUser.username
+                                            ? `@${previewUser.username}`
+                                            : '—'
+                                    }}
                                 </p>
                             </div>
                             <div>
-                                <Label
-                                    class="text-[10px] font-bold tracking-widest text-muted-foreground uppercase"
-                                    >Статус</Label
-                                >
+                                <p class="text-xs text-muted-foreground">
+                                    Статус
+                                </p>
                                 <div class="mt-0.5">
                                     <Badge
-                                        :class="
+                                        :class="[
                                             statusConfig[
                                                 previewUser.account_status
-                                            ]?.bg
-                                        "
+                                            ]?.bg,
+                                            statusConfig[
+                                                previewUser.account_status
+                                            ]?.color,
+                                        ]"
                                         class="border-0"
                                     >
                                         {{
@@ -581,6 +717,19 @@ function toggleDepartment(id: number) {
                                         }}
                                     </Badge>
                                 </div>
+                            </div>
+                            <div
+                                v-if="
+                                    previewUser.account_status === 'rejected' &&
+                                    previewUser.rejection_reason
+                                "
+                            >
+                                <p class="text-xs text-muted-foreground">
+                                    Причина отказа
+                                </p>
+                                <p class="text-sm font-medium">
+                                    {{ previewUser.rejection_reason }}
+                                </p>
                             </div>
                         </div>
                     </div>
@@ -635,6 +784,7 @@ function toggleDepartment(id: number) {
                                     v-bind="attrs"
                                     v-model="approvalForm.title"
                                     placeholder="Исполнительный директор..."
+                                    maxlength="100"
                                     class="min-h-11"
                                 />
                             </FormField>
@@ -700,7 +850,13 @@ function toggleDepartment(id: number) {
                             </p>
                         </fieldset>
 
-                        <!-- Departments (Filtered) -->
+                        <p role="status" class="sr-only">
+                            {{
+                                departmentRecommendationStatus(
+                                    approvalDepartments,
+                                )
+                            }}
+                        </p>
                         <fieldset
                             id="registration-departments"
                             tabindex="-1"
@@ -734,12 +890,19 @@ function toggleDepartment(id: number) {
                                 class="grid grid-cols-1 gap-2 rounded-xl border p-3 sm:grid-cols-2"
                             >
                                 <div
-                                    v-for="dept in availableDepartments"
+                                    v-for="dept in approvalDepartments"
                                     :key="dept.id"
                                     class="flex min-w-0 items-center gap-2"
                                 >
                                     <Checkbox
                                         :id="'dept-' + dept.id"
+                                        class="shrink-0"
+                                        :aria-describedby="
+                                            dept.recommended
+                                                ? 'registration-dept-recommendation-' +
+                                                  dept.id
+                                                : undefined
+                                        "
                                         :model-value="
                                             approvalForm.department_ids.includes(
                                                 dept.id,
@@ -755,14 +918,21 @@ function toggleDepartment(id: number) {
                                         class="min-h-11 min-w-0 flex-1 cursor-pointer py-2 text-sm break-words select-none"
                                     >
                                         <span
-                                            class="font-normal text-muted-foreground"
-                                            >[{{
-                                                departments.find(
-                                                    (d) => d.id === dept.id,
-                                                )?.project?.name || 'Общий'
-                                            }}]</span
-                                        ><br />
+                                            class="block text-muted-foreground"
+                                        >
+                                            {{ dept.project?.name || 'Общий' }}
+                                        </span>
                                         {{ dept.name }}
+                                        <span
+                                            v-if="dept.recommended"
+                                            :id="
+                                                'registration-dept-recommendation-' +
+                                                dept.id
+                                            "
+                                            class="mt-1 block w-fit rounded bg-muted px-1.5 py-0.5 text-xs font-medium text-foreground"
+                                        >
+                                            Рекомендуем
+                                        </span>
                                     </label>
                                 </div>
                             </div>
@@ -813,30 +983,49 @@ function toggleDepartment(id: number) {
                     "
                     #actions
                 >
-                    <ActionButton
-                        v-if="previewUser.account_status === 'pending'"
-                        variant="ghost"
-                        class="text-destructive hover:bg-destructive/10"
-                        :busy="processing === 'reject'"
-                        busy-label="Отклоняем…"
-                        :disabled="!!processing"
-                        @click="reject(previewUser.id)"
-                    >
-                        Отклонить
-                    </ActionButton>
-                    <ActionButton
-                        :busy="processing === 'approve'"
-                        busy-label="Активируем…"
-                        :disabled="!!processing || !!activationHint"
-                        :aria-describedby="
-                            activationHint
-                                ? 'registration-activation-hint'
-                                : undefined
-                        "
-                        @click="approve(previewUser.id)"
-                    >
-                        Активировать аккаунт
-                    </ActionButton>
+                    <template v-if="choosingRejection">
+                        <Button
+                            variant="outline"
+                            :disabled="!!processing"
+                            @click="backToRegistration"
+                        >
+                            Назад
+                        </Button>
+                        <ActionButton
+                            variant="destructive"
+                            :busy="processing === 'reject'"
+                            busy-label="Отклоняем…"
+                            :disabled="!!processing || !rejectionReason"
+                            @click="reject(previewUser)"
+                        >
+                            Отклонить заявку
+                        </ActionButton>
+                    </template>
+                    <template v-else>
+                        <Button
+                            v-if="previewUser.account_status === 'pending'"
+                            id="registration-open-rejection"
+                            variant="ghost"
+                            class="text-destructive hover:bg-destructive/10"
+                            :disabled="!!processing"
+                            @click="showRejectionReasons"
+                        >
+                            Отклонить
+                        </Button>
+                        <ActionButton
+                            :busy="processing === 'approve'"
+                            busy-label="Активируем…"
+                            :disabled="!!processing || !!activationHint"
+                            :aria-describedby="
+                                activationHint
+                                    ? 'registration-activation-hint'
+                                    : undefined
+                            "
+                            @click="approve(previewUser)"
+                        >
+                            Активировать аккаунт
+                        </ActionButton>
+                    </template>
                 </template>
             </FormDialog>
         </Dialog>

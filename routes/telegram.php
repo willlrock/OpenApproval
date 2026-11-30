@@ -1,7 +1,11 @@
 <?php
 
 use App\Models\ApprovalRequest;
+use App\Models\Role;
 use App\Models\User;
+use App\Services\RegistrationReview;
+use App\Services\UserAdministration;
+use App\Support\RequestStatus;
 use App\Telegram\Conversations\AdminPanel;
 use App\Telegram\Conversations\CancelSupplyRequest;
 use App\Telegram\Conversations\ConvertSupplyRequest;
@@ -23,13 +27,10 @@ use SergiX44\Nutgram\Telegram\Types\Keyboard\InlineKeyboardButton;
 use SergiX44\Nutgram\Telegram\Types\Keyboard\InlineKeyboardMarkup;
 
 /** @var Nutgram $bot */
+$bot->middleware(new \App\Telegram\Middleware\EnsurePrivateChat);
 $bot->middleware(new \App\Telegram\Middleware\EnsureActiveAccount);
 
-// ─────────────────────────────────────────────────────────────────────────────
-// HELPERS
-// ─────────────────────────────────────────────────────────────────────────────
-
-require_once __DIR__.'/telegram-helpers.php';
+require_once __DIR__.'/../app/Helpers/telegram.php';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // BASIC COMMANDS
@@ -40,7 +41,7 @@ $bot->onCommand('start', function (Nutgram $bot) {
     $telegramUser = User::where('telegram_id', $telegramId)->first();
 
     if (! $telegramUser) {
-        $applicantRole = \App\Models\Role::where('name', 'requester')->first();
+        $applicantRole = Role::where('name', 'requester')->first();
         User::create([
             'telegram_id' => $telegramId,
             'account_status' => 'new',
@@ -66,14 +67,7 @@ $bot->onCommand('start', function (Nutgram $bot) {
     }
 
     if ($telegramUser->isRejected()) {
-        // A rejection must not be a permanent lockout — let the user re-apply.
-        $bot->sendMessage(
-            __('bot.start_rejected', [], $lang),
-            parse_mode: 'HTML',
-            reply_markup: InlineKeyboardMarkup::make()->addRow(
-                InlineKeyboardButton::make(__('bot.reg_reapply_btn', [], $lang), callback_data: 'reg:reapply')
-            )
-        );
+        app(RegistrationReview::class)->sendRejection($bot, $telegramUser);
 
         return;
     }
@@ -105,11 +99,13 @@ $bot->onCommand('start', function (Nutgram $bot) {
         $msg .= __('bot.start_dept_line', ['dept' => $deptLabel], $lang);
     }
     if ($telegramUser->title) {
-        $msg .= __('bot.start_title_line', ['title' => $telegramUser->title], $lang);
+        $msg .= __('bot.start_title_line', ['title' => e($telegramUser->title)], $lang);
     }
     $msg .= __('bot.start_use_menu', [], $lang);
 
     $bot->sendMessage($msg, parse_mode: 'HTML', reply_markup: Menu::main($telegramUser));
+    app(\App\Services\TelegramBotAvailability::class)->recordSuccess($telegramUser);
+    app(\App\Services\RequestEffects::class)->resumeTelegramFor($telegramUser);
 });
 
 $bot->onCommand('help', function (Nutgram $bot) {
@@ -124,7 +120,7 @@ $bot->onCommand('help', function (Nutgram $bot) {
 
 $bot->onCommand('cancel', function (Nutgram $bot) {
     $user = User::where('telegram_id', $bot->userId())->first();
-    $lang = $user?->lang ?? 'ru';
+    $lang = $user->lang ?? 'ru';
     $bot->sendMessage(
         __('bot.op_cancelled', [], $lang),
         reply_markup: $user?->isApproved() ? Menu::main($user) : Menu::remove()
@@ -137,13 +133,9 @@ $bot->onCommand('cancel', function (Nutgram $bot) {
 
 $bot->onCallbackQueryData('global:cancel', function (Nutgram $bot) {
     $user = User::where('telegram_id', $bot->userId())->first();
-    $lang = $user?->lang ?? 'ru';
+    $lang = $user->lang ?? 'ru';
 
-    $bot->answerCallbackQuery(text: __('bot.op_cancelled', [], $lang));
-    try {
-        $bot->editMessageReplyMarkup(reply_markup: null);
-    } catch (\Exception) {
-    }
+    dismissTappedButton($bot, text: __('bot.op_cancelled', [], $lang));
 
     $bot->sendMessage(
         __('bot.op_cancelled_full', [], $lang),
@@ -172,15 +164,16 @@ $bot->onCommand('link {token}', function (Nutgram $bot, string $token) {
     if ($bot->chatId() !== $bot->userId()) {
         return;
     }
+    $lang = \App\Helpers\BotLang::getLang($bot);
     if (\Illuminate\Support\Facades\RateLimiter::tooManyAttempts('telegram-link:'.$bot->userId(), 5)) {
-        $bot->sendMessage('Слишком много попыток. Повторите через минуту.');
+        $bot->sendMessage(__('bot.link_too_many', [], $lang));
 
         return;
     }
     \Illuminate\Support\Facades\RateLimiter::hit('telegram-link:'.$bot->userId(), 60);
     try {
         app(\App\Services\TelegramAccountLink::class)->consume($token, $bot->userId(), $bot->user()->username);
-        $bot->sendMessage('Telegram привязан к вашему аккаунту. Отправьте /start.');
+        $bot->sendMessage(__('bot.link_done', [], $lang));
     } catch (\Illuminate\Validation\ValidationException $e) {
         $bot->sendMessage($e->getMessage());
     }
@@ -190,126 +183,100 @@ $bot->onCommand('link {token}', function (Nutgram $bot, string $token) {
 // REGISTRATION CALLBACKS
 // ─────────────────────────────────────────────────────────────────────────────
 
+$bot->onCallbackQueryData('user_rename:{id}', function (Nutgram $bot, $id) {
+    $bot->answerCallbackQuery();
+    AdminPanel::beginRename($bot, (int) $id);
+});
+
 $bot->onCallbackQueryData('reg_approve:{id}', function (Nutgram $bot, $id) {
     $admin = User::where('telegram_id', $bot->userId())->first();
-    $lang = $admin?->lang ?? 'ru';
-
-    if (! $admin || ! in_array($admin->role, ['admin', 'superadmin'])) {
+    $lang = $admin->lang ?? 'ru';
+    if (! $admin?->isApproved() || ! $admin->isAdmin()) {
         $bot->answerCallbackQuery(text: __('bot.cb_no_permission', [], $lang), show_alert: true);
-
-        return;
-    }
-
-    $user = User::find((int) $id);
-    if (! $user) {
-        $bot->answerCallbackQuery(text: __('bot.cb_user_not_found', [], $lang), show_alert: true);
-
-        return;
-    }
-    if ($user->account_status === 'approved') {
-        $bot->answerCallbackQuery(text: __('bot.cb_already_approved', [], $lang), show_alert: true);
-
-        return;
-    }
-
-    try {
-        app(\App\Services\UserAdministration::class)->update($admin, $user->id, ['account_status' => 'approved']);
-    } catch (\Throwable) {
-        $bot->answerCallbackQuery(text: __('bot.cb_no_permission', [], $lang), show_alert: true);
-
-        return;
-    }
-    $bot->answerCallbackQuery(text: __('bot.cb_user_approved_toast', [], $lang));
-    try {
-        $bot->editMessageReplyMarkup(reply_markup: null);
-    } catch (\Exception) {
-    }
-
-    $bot->sendMessage(
-        __('bot.cb_user_approved_msg', ['name' => $user->full_name], $lang),
-        parse_mode: 'HTML'
-    );
-
-    try {
-        $userLang = $user->lang ?? 'ru';
-        $groupKeyboard = InlineKeyboardMarkup::make()->addRow(
-            InlineKeyboardButton::make(
-                text: $userLang === 'ru' ? '👥 Вступить в канал' : '👥 Join Channel',
-                url: config('telegram.channel_invite_url')
-            )
-        );
-        app(\App\Services\TelegramNotificationMessage::class)->sendTranslated(
-            $bot, 'notifications.registration_approved', ['login' => route('login'), 'recovery' => route('password.request')],
-            $userLang, $user->telegram_id, $groupKeyboard
-        );
-    } catch (\Exception $e) {
-        \Illuminate\Support\Facades\Log::warning("Could not notify user {$user->id}: ".$e->getMessage());
-    }
-});
-
-$bot->onCallbackQueryData('reg_reject:{id}', function (Nutgram $bot, $id) {
-    $admin = User::where('telegram_id', $bot->userId())->first();
-    $lang = $admin?->lang ?? 'ru';
-
-    if (! $admin || ! in_array($admin->role, ['admin', 'superadmin'])) {
-        $bot->answerCallbackQuery(text: __('bot.cb_no_permission', [], $lang), show_alert: true);
-
-        return;
-    }
-
-    $user = User::find((int) $id);
-    if (! $user) {
-        $bot->answerCallbackQuery(text: __('bot.cb_user_not_found', [], $lang), show_alert: true);
-
-        return;
-    }
-
-    try {
-        app(\App\Services\UserAdministration::class)->rejectRegistration($admin, $user->id);
-    } catch (\Throwable) {
-        $bot->answerCallbackQuery(text: __('bot.cb_no_permission', [], $lang), show_alert: true);
-
-        return;
-    }
-    $bot->answerCallbackQuery(text: __('bot.cb_user_rejected_toast', [], $lang));
-    try {
-        $bot->editMessageReplyMarkup(reply_markup: null);
-    } catch (\Exception) {
-    }
-
-    $bot->sendMessage(
-        __('bot.cb_user_rejected_msg', ['name' => $user->full_name], $lang),
-        parse_mode: 'HTML'
-    );
-
-    try {
-        $userLang = $user->lang ?? 'ru';
-        app(\App\Services\TelegramNotificationMessage::class)->sendTranslated($bot, 'notifications.registration_rejected', [], $userLang, $user->telegram_id);
-    } catch (\Exception $e) {
-        \Illuminate\Support\Facades\Log::warning("Could not notify user {$user->id}: ".$e->getMessage());
-    }
-});
-
-$bot->onCallbackQueryData('reg:reapply', function (Nutgram $bot) {
-    $user = User::where('telegram_id', $bot->userId())->first();
-    $lang = $user?->lang ?? 'ru';
-
-    if (! $user || ! $user->isRejected()) {
-        $bot->answerCallbackQuery(text: __('bot.cb_user_not_found', [], $lang), show_alert: true);
 
         return;
     }
 
     $bot->answerCallbackQuery();
-    try {
-        $bot->editMessageReplyMarkup(reply_markup: null);
-    } catch (\Exception) {
+    $bot->sendMessage(__('bot.reg_configure_on_web', ['url' => route('registrations', ['search' => User::find((int) $id)?->full_name])], $lang));
+})->whereNumber('id');
+
+$chooseRegistrationReason = function (Nutgram $bot, $id, string $token = 'legacy') {
+    $admin = User::where('telegram_id', $bot->userId())->first();
+    $lang = $admin->lang ?? 'ru';
+    if (! $admin?->isApproved() || ! $admin->isAdmin()) {
+        $bot->answerCallbackQuery(text: __('bot.cb_no_permission', [], $lang), show_alert: true);
+
+        return;
     }
 
-    // Back to 'new' so the wizard can overwrite the old data and re-submit.
-    $user->update(['account_status' => 'new']);
-    RegisterUser::begin($bot);
-});
+    $user = User::find((int) $id);
+    if (! $user || ! $user->isPending() || ($user->registration_token ?? 'legacy') !== $token) {
+        $bot->answerCallbackQuery(text: __('bot.reg_review_expired', [], $lang), show_alert: true);
+
+        return;
+    }
+
+    try {
+        app(UserAdministration::class)->assertCanChangeAccess($admin, $user);
+    } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface) {
+        $bot->answerCallbackQuery(text: __('bot.cb_no_permission', [], $lang), show_alert: true);
+
+        return;
+    }
+
+    $keyboard = InlineKeyboardMarkup::make();
+    foreach (RegistrationReview::reasonLabels($lang) as $reason => $label) {
+        $keyboard->addRow(InlineKeyboardButton::make($label, callback_data: "reg_deny:{$user->id}:{$token}:{$reason}"));
+    }
+    $bot->answerCallbackQuery();
+    $bot->sendMessage(__('bot.reg_choose_reason', ['name' => $user->full_name], $lang), reply_markup: $keyboard);
+};
+$bot->onCallbackQueryData('reg_reject:{id}:{token}', $chooseRegistrationReason)
+    ->whereNumber('id')->whereAlphaNumeric('token');
+$bot->onCallbackQueryData('reg_reject:{id}', $chooseRegistrationReason)->whereNumber('id');
+
+$bot->onCallbackQueryData('reg_deny:{id}:{token}:{reason}', function (Nutgram $bot, $id, $token, $reason) {
+    $admin = User::where('telegram_id', $bot->userId())->first();
+    $lang = $admin->lang ?? 'ru';
+    try {
+        abort_unless($admin !== null, 403);
+        $user = app(UserAdministration::class)->rejectRegistration($admin, (int) $id, $reason, $token === 'legacy' ? null : $token);
+    } catch (\Illuminate\Validation\ValidationException|\Illuminate\Database\Eloquent\ModelNotFoundException) {
+        $bot->answerCallbackQuery(text: __('bot.reg_review_expired', [], $lang), show_alert: true);
+
+        return;
+    } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface) {
+        $bot->answerCallbackQuery(text: __('bot.cb_no_permission', [], $lang), show_alert: true);
+
+        return;
+    }
+
+    app(RegistrationReview::class)->notifyRejected($user);
+    dismissTappedButton($bot, text: __('bot.cb_user_rejected_toast', [], $lang));
+})->whereNumber('id')->whereAlphaNumeric('token')->whereAlpha('reason');
+
+$resumeRegistration = function (Nutgram $bot, string $token = 'legacy', bool $edit = false) {
+    $user = User::where('telegram_id', $bot->userId())->first();
+    $lang = $user->lang ?? 'ru';
+
+    if (! $user?->isRejected()
+        || ($user->registration_token ?? 'legacy') !== $token
+        || $user->registration_rejection_reason === RegistrationReview::NOT_EMPLOYEE
+        || ($edit && ! in_array($user->registration_rejection_reason, RegistrationReview::REASONS, true))) {
+        $bot->answerCallbackQuery(text: __('bot.reg_review_expired', [], $lang), show_alert: true);
+
+        return;
+    }
+
+    $bot->answerCallbackQuery();
+    RegisterUser::begin($bot, data: [$user, $edit]);
+};
+$bot->onCallbackQueryData('reg_fix:{token}', fn (Nutgram $bot, $token) => $resumeRegistration($bot, $token, true))
+    ->whereAlphaNumeric('token');
+$bot->onCallbackQueryData('reg_restart:{token}', $resumeRegistration)
+    ->whereAlphaNumeric('token');
+$bot->onCallbackQueryData('reg:reapply', $resumeRegistration);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // REQUEST CALLBACKS
@@ -321,11 +288,7 @@ $bot->onCallbackQueryData('convert_supply:{id}', function (Nutgram $bot, $id) {
 });
 
 $bot->onCallbackQueryData('cancel_supply:{id}', function (Nutgram $bot, $id) {
-    $bot->answerCallbackQuery();
-    try {
-        $bot->editMessageReplyMarkup(reply_markup: null);
-    } catch (\Exception) {
-    }
+    dismissTappedButton($bot);
     CancelSupplyRequest::begin($bot, data: [(int) $id]);
 });
 
@@ -335,15 +298,23 @@ $bot->onCallbackQueryData('edit_rejected:{id}', function (Nutgram $bot, $id) {
 });
 
 $bot->onCallbackQueryData('reject:{id}', function (Nutgram $bot, $id) {
-    [$id, $revision] = array_pad(explode('_', (string) $id, 2), 2, '1');
-    $id = (int) $id;
-    $revision = (int) $revision;
+    [$id, $revision] = decisionToken($id);
+    dismissTappedButton($bot);
+    RejectRequest::begin($bot, data: [$id, $revision]);
+});
+
+// Website parity: return the request to its author for changes.
+$bot->onCallbackQueryData('changes:{id}', function (Nutgram $bot, $id) {
+    [$id, $revision] = decisionToken($id);
+    dismissTappedButton($bot);
+    RejectRequest::begin($bot, data: [$id, $revision, true]);
+});
+
+// Website parity: the last approver extends the chain with one more approver.
+$bot->onCallbackQueryData('add_apr:{id}', function (Nutgram $bot, $id) {
+    [$id, $revision] = decisionToken($id);
     $bot->answerCallbackQuery();
-    try {
-        $bot->editMessageReplyMarkup(reply_markup: null);
-    } catch (\Exception) {
-    }
-    RejectRequest::begin($bot, data: [(int) $id, $revision]);
+    \App\Telegram\Conversations\AddApprover::begin($bot, data: [$id, $revision]);
 });
 
 $bot->onCallbackQueryData('pay_manage:{id}', function (Nutgram $bot, $id) {
@@ -352,9 +323,7 @@ $bot->onCallbackQueryData('pay_manage:{id}', function (Nutgram $bot, $id) {
 });
 
 $bot->onCallbackQueryData('approve:{id}', function (Nutgram $bot, $id) {
-    [$id, $revision] = array_pad(explode('_', (string) $id, 2), 2, '1');
-    $id = (int) $id;
-    $revision = (int) $revision;
+    [$id, $revision] = decisionToken($id);
     $telegramUser = User::where('telegram_id', $bot->userId())->first();
     if (! $telegramUser) {
         return;
@@ -368,33 +337,21 @@ $bot->onCallbackQueryData('approve:{id}', function (Nutgram $bot, $id) {
 
         return;
     }
-    if ($request->status !== 'pending_approval') {
+    if ($request->status !== RequestStatus::PENDING_APPROVAL) {
         $bot->answerCallbackQuery(text: __('bot.cb_request_processed', [], $lang), show_alert: true);
 
         return;
     }
 
-    $currentApproval = $request->approvals->firstWhere('level', $request->expected_approval_level);
-    if (! $currentApproval || $currentApproval->approver_id !== $telegramUser->id) {
+    // Same rule as the website's "Согласовать" button.
+    if (! app(\App\Policies\ApprovalRequestPolicy::class)->approve($telegramUser, $request)) {
         $bot->answerCallbackQuery(text: __('bot.cb_cant_approve_now', [], $lang), show_alert: true);
-
-        return;
-    }
-    if ($currentApproval->status !== 'pending') {
-        $bot->answerCallbackQuery(text: __('bot.cb_already_decided', [], $lang), show_alert: true);
 
         return;
     }
 
     // Ask whether to add an optional comment before finalizing.
-    try {
-        $bot->answerCallbackQuery();
-    } catch (\Exception) {
-    }
-    try {
-        $bot->editMessageReplyMarkup(reply_markup: null);
-    } catch (\Exception) {
-    }
+    dismissTappedButton($bot);
 
     $kb = InlineKeyboardMarkup::make()->addRow(
         InlineKeyboardButton::make(__('bot.cb_btn_with_comment', [], $lang), callback_data: "approve_comment:{$id}_{$revision}"),
@@ -413,33 +370,24 @@ $bot->onCallbackQueryData('approve:{id}', function (Nutgram $bot, $id) {
 });
 
 $bot->onCallbackQueryData('approve_skip:{id}', function (Nutgram $bot, $id) {
-    [$id, $revision] = array_pad(explode('_', (string) $id, 2), 2, '1');
-    $id = (int) $id;
-    $revision = (int) $revision;
-    try {
-        $bot->answerCallbackQuery();
-    } catch (\Exception) {
+    [$id, $revision] = decisionToken($id);
+    dismissTappedButton($bot);
+    $request = ApprovalRequest::find($id);
+    $actor = User::where('telegram_id', $bot->userId())->first();
+    if ($request && $actor && $request->revision === $revision
+        && app(\App\Services\ApprovalParticipantPolicy::class)->canDecide($request, $actor)
+        && app(\App\Services\ManagementDocumentService::class)->requiresPastDateConfirmation($request)) {
+        \App\Telegram\Conversations\ApproveComment::begin($bot, data: [$id, $revision]);
+
+        return;
     }
-    try {
-        $bot->editMessageReplyMarkup(reply_markup: null);
-    } catch (\Exception) {
-    }
-    finalizeApproval($bot, (int) $id, null, $revision);
+    finalizeApproval($bot, $id, null, $revision);
 });
 
 $bot->onCallbackQueryData('approve_comment:{id}', function (Nutgram $bot, $id) {
-    [$id, $revision] = array_pad(explode('_', (string) $id, 2), 2, '1');
-    $id = (int) $id;
-    $revision = (int) $revision;
-    try {
-        $bot->answerCallbackQuery();
-    } catch (\Exception) {
-    }
-    try {
-        $bot->editMessageReplyMarkup(reply_markup: null);
-    } catch (\Exception) {
-    }
-    \App\Telegram\Conversations\ApproveComment::begin($bot, data: [(int) $id, $revision]);
+    [$id, $revision] = decisionToken($id);
+    dismissTappedButton($bot);
+    \App\Telegram\Conversations\ApproveComment::begin($bot, data: [$id, $revision]);
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -448,7 +396,7 @@ $bot->onCallbackQueryData('approve_comment:{id}', function (Nutgram $bot, $id) {
 
 $bot->onCallbackQueryData('del_req:{id}', function (Nutgram $bot, $id) {
     $user = User::where('telegram_id', $bot->userId())->first();
-    $lang = $user?->lang ?? 'ru';
+    $lang = $user->lang ?? 'ru';
 
     $request = ApprovalRequest::find((int) $id);
     if (! $user || ! $request) {
@@ -461,7 +409,7 @@ $bot->onCallbackQueryData('del_req:{id}', function (Nutgram $bot, $id) {
 
         return;
     }
-    if (! in_array($request->status, ['pending_supply', 'pending_approval', 'rejected', 'cancelled'], true)) {
+    if (! app(\App\Policies\ApprovalRequestPolicy::class)->delete($user, $request)) {
         $bot->answerCallbackQuery(text: __('bot.del_not_allowed', [], $lang), show_alert: true);
 
         return;
@@ -483,15 +431,11 @@ $bot->onCallbackQueryData('del_req:{id}', function (Nutgram $bot, $id) {
 
 $bot->onCallbackQueryData('del_req_yes:{id}', function (Nutgram $bot, $id) {
     $user = User::where('telegram_id', $bot->userId())->first();
-    $lang = $user?->lang ?? 'ru';
+    $lang = $user->lang ?? 'ru';
 
-    $request = ApprovalRequest::with(['approvals.approver'])->find((int) $id);
+    $request = ApprovalRequest::find((int) $id);
     if (! $user || ! $request) {
-        $bot->answerCallbackQuery(text: __('bot.cb_request_not_found', [], $lang), show_alert: true);
-        try {
-            $bot->editMessageReplyMarkup(reply_markup: null);
-        } catch (\Exception) {
-        }
+        dismissTappedButton($bot, text: __('bot.cb_request_not_found', [], $lang), show_alert: true);
 
         return;
     }
@@ -500,28 +444,10 @@ $bot->onCallbackQueryData('del_req_yes:{id}', function (Nutgram $bot, $id) {
 
         return;
     }
-    if (! in_array($request->status, ['pending_supply', 'pending_approval', 'rejected', 'cancelled'], true)) {
-        $bot->answerCallbackQuery(text: __('bot.del_not_allowed', [], $lang), show_alert: true);
 
-        return;
-    }
+    dismissTappedButton($bot);
 
-    $bot->answerCallbackQuery();
-    try {
-        $bot->editMessageReplyMarkup(reply_markup: null);
-    } catch (\Exception) {
-    }
-
-    // Let the approver whose turn it is know the request is gone.
-    $currentApproval = $request->approvals
-        ->where('level', $request->expected_approval_level)
-        ->where('status', 'pending')
-        ->first();
-
-    $requestId = $request->id;
-    $wasPending = $request->status === 'pending_approval';
-
-    // Soft deletion preserves children and document files for restoration.
+    // RequestDeletion checks ApprovalRequestPolicy, soft-deletes and notifies the waiting approver.
     try {
         app(\App\Services\RequestDeletion::class)->delete($request->id, $user);
     } catch (\Illuminate\Validation\ValidationException) {
@@ -530,166 +456,48 @@ $bot->onCallbackQueryData('del_req_yes:{id}', function (Nutgram $bot, $id) {
         return;
     }
 
-    $bot->sendMessage(__('bot.del_done', ['id' => $requestId], $lang), parse_mode: 'HTML');
-
-    if ($wasPending && $currentApproval?->approver?->telegram_id) {
-        try {
-            $aprLang = $currentApproval->approver->lang ?? 'ru';
-            app(\App\Services\TelegramNotificationMessage::class)->sendTranslated(
-                $bot, 'bot.del_approver_notice', ['id' => $requestId, 'name' => $user->full_name ?? ''], $aprLang,
-                $currentApproval->approver->telegram_id
-            );
-        } catch (\Exception $e) {
-            \Illuminate\Support\Facades\Log::warning('Failed to notify approver about deleted request: '.$e->getMessage());
-        }
-    }
+    $bot->sendMessage(__('bot.del_done', ['id' => $request->id], $lang), parse_mode: 'HTML');
 });
 
 $bot->onCallbackQueryData('del_req_no:{id}', function (Nutgram $bot, $id) {
     $user = User::where('telegram_id', $bot->userId())->first();
-    $lang = $user?->lang ?? 'ru';
+    $lang = $user->lang ?? 'ru';
 
-    $bot->answerCallbackQuery();
-    try {
-        $bot->editMessageReplyMarkup(reply_markup: null);
-    } catch (\Exception) {
-    }
+    dismissTappedButton($bot);
     $bot->sendMessage(__('bot.del_cancelled', [], $lang));
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// MENU BUTTON HANDLERS — Russian
+// MENU BUTTON HANDLERS — one handler per button, registered for every bot
+// language from the same translations Menu::main() uses for the keyboard.
 // ─────────────────────────────────────────────────────────────────────────────
 
-$bot->onText('📋 Заявка на расход', function (Nutgram $bot) {
-    if (! checkUserAccess($bot)) {
-        return;
+$menuActions = [
+    'menu_expense' => fn (Nutgram $bot) => CreateApprovalRequest::begin($bot),
+    'menu_expense_pdf' => fn (Nutgram $bot) => CreateApprovalPdfRequest::begin($bot),
+    'menu_management_document' => fn (Nutgram $bot) => CreateManagementDocument::begin($bot),
+    'menu_supply' => fn (Nutgram $bot) => CreateSupplyRequest::begin($bot),
+    'menu_my_requests' => fn (Nutgram $bot) => MyRequests::begin($bot),
+    'menu_stats' => fn (Nutgram $bot) => ViewStats::begin($bot),
+    'menu_my_approvals' => fn (Nutgram $bot) => MyApprovals::begin($bot),
+    'menu_finance' => fn (Nutgram $bot) => FinancePanel::begin($bot),
+];
+foreach (['ru', 'en'] as $menuLang) {
+    foreach ($menuActions as $key => $action) {
+        $bot->onText(__('bot.'.$key, [], $menuLang), function (Nutgram $bot) use ($action) {
+            if (checkUserAccess($bot)) {
+                $action($bot);
+            }
+        });
     }
-    CreateApprovalRequest::begin($bot);
-});
-
-$bot->onText('📄 Заявка из PDF', function (Nutgram $bot) {
-    if (! checkUserAccess($bot)) {
-        return;
-    }
-    CreateApprovalPdfRequest::begin($bot);
-});
-
-$bot->onText('📄 Приказ / постановление', function (Nutgram $bot) {
-    if (! checkUserAccess($bot)) {
-        return;
-    }
-    CreateManagementDocument::begin($bot);
-});
-
-$bot->onText('📦 Заявка на снабжение', function (Nutgram $bot) {
-    if (! checkUserAccess($bot)) {
-        return;
-    }
-    CreateSupplyRequest::begin($bot);
-});
-
-$bot->onText('📂 Мои заявки', function (Nutgram $bot) {
-    if (! checkUserAccess($bot)) {
-        return;
-    }
-    MyRequests::begin($bot);
-});
-
-$bot->onText('📊 Статистика', function (Nutgram $bot) {
-    if (! checkUserAccess($bot)) {
-        return;
-    }
-    ViewStats::begin($bot);
-});
-
-$bot->onText('⚙️ Админ панель', function (Nutgram $bot) {
-    $user = User::where('telegram_id', $bot->userId())->first();
-    if (in_array($user?->role, ['admin', 'superadmin', 'supplier'])) {
-        AdminPanel::begin($bot);
-    }
-});
-
-$bot->onText('✅ Мои согласования', function (Nutgram $bot) {
-    if (! checkUserAccess($bot)) {
-        return;
-    }
-    MyApprovals::begin($bot);
-});
-
-$bot->onText('🗄 Кабинет оплат', function (Nutgram $bot) {
-    if (! checkUserAccess($bot)) {
-        return;
-    }
-    FinancePanel::begin($bot);
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// MENU BUTTON HANDLERS — English
-// ─────────────────────────────────────────────────────────────────────────────
-
-$bot->onText('📋 Expense Request', function (Nutgram $bot) {
-    if (! checkUserAccess($bot)) {
-        return;
-    }
-    CreateApprovalRequest::begin($bot);
-});
-
-$bot->onText('📄 PDF Request', function (Nutgram $bot) {
-    if (! checkUserAccess($bot)) {
-        return;
-    }
-    CreateApprovalPdfRequest::begin($bot);
-});
-
-$bot->onText('📄 Order / resolution', function (Nutgram $bot) {
-    if (! checkUserAccess($bot)) {
-        return;
-    }
-    CreateManagementDocument::begin($bot);
-});
-
-$bot->onText('📦 Supply Request', function (Nutgram $bot) {
-    if (! checkUserAccess($bot)) {
-        return;
-    }
-    CreateSupplyRequest::begin($bot);
-});
-
-$bot->onText('📂 My Requests', function (Nutgram $bot) {
-    if (! checkUserAccess($bot)) {
-        return;
-    }
-    MyRequests::begin($bot);
-});
-
-$bot->onText('📊 Statistics', function (Nutgram $bot) {
-    if (! checkUserAccess($bot)) {
-        return;
-    }
-    ViewStats::begin($bot);
-});
-
-$bot->onText('⚙️ Admin Panel', function (Nutgram $bot) {
-    $user = User::where('telegram_id', $bot->userId())->first();
-    if (in_array($user?->role, ['admin', 'superadmin', 'supplier'])) {
-        AdminPanel::begin($bot);
-    }
-});
-
-$bot->onText('✅ My Approvals', function (Nutgram $bot) {
-    if (! checkUserAccess($bot)) {
-        return;
-    }
-    MyApprovals::begin($bot);
-});
-
-$bot->onText('🗄 Payment Cabinet', function (Nutgram $bot) {
-    if (! checkUserAccess($bot)) {
-        return;
-    }
-    FinancePanel::begin($bot);
-});
+    // The admin panel has its own role check (suppliers manage the supplier directory there).
+    $bot->onText(__('bot.menu_admin', [], $menuLang), function (Nutgram $bot) {
+        $user = User::where('telegram_id', $bot->userId())->first();
+        if (in_array($user?->role, ['admin', 'superadmin', 'supplier'])) {
+            AdminPanel::begin($bot);
+        }
+    });
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // FALLBACK FOR EXPIRED-DIALOG BUTTONS
@@ -701,16 +509,9 @@ $bot->onText('🗄 Payment Cabinet', function (Nutgram $bot) {
 
 $bot->onCallbackQuery(function (Nutgram $bot) {
     $user = User::where('telegram_id', $bot->userId())->first();
-    $lang = $user?->lang ?? 'ru';
+    $lang = $user->lang ?? 'ru';
 
-    try {
-        $bot->answerCallbackQuery(text: __('bot.cb_session_expired_full', [], $lang), show_alert: true);
-    } catch (\Exception) {
-    }
-    try {
-        $bot->editMessageReplyMarkup(reply_markup: null);
-    } catch (\Exception) {
-    }
+    dismissTappedButton($bot, text: __('bot.cb_session_expired_full', [], $lang), show_alert: true);
 });
 
 // Recovery operations live in ApprovalRouteRecovery; this endpoint only collects input.
@@ -718,3 +519,10 @@ $bot->onCallbackQueryData('recover_route:{id}_{revision}', function (Nutgram $bo
     $bot->answerCallbackQuery();
     \App\Telegram\Conversations\RecoverApprovalRoute::begin($bot, (int) $id, (int) $revision);
 });
+
+$bot->onCallbackQueryData('record_delivery:{id}', function (Nutgram $bot, $id) {
+    \App\Telegram\Conversations\RecordSupplyDelivery::begin($bot, (int) $id);
+});
+
+$bot->onCallbackQueryData('cash:{action}:{id}:{token}', \App\Telegram\CashHandoverCallback::class)
+    ->whereIn('action', ['confirm', 'dispute'])->whereNumber('id')->where('token', '[a-f0-9]{24}');

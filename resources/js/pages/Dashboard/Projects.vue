@@ -36,6 +36,11 @@ import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
 import AppLayout from '@/layouts/AppLayout.vue';
 import { formatCount } from '@/lib/formatCount';
+import { projects as projectsRoute } from '@/routes';
+import {
+    deleteMethod as projectDeleteRoute,
+    update as projectUpdateRoute,
+} from '@/routes/projects';
 import type { BreadcrumbItem } from '@/types';
 
 interface DepartmentItem {
@@ -62,8 +67,7 @@ interface Project {
 defineProps<{ projects: Project[] }>();
 
 const breadcrumbs: BreadcrumbItem[] = [
-    { title: 'Обзор', href: '/dashboard' },
-    { title: 'Проекты', href: '/dashboard/projects' },
+    { title: 'Проекты', href: projectsRoute().url },
 ];
 
 const dialogOpen = ref(false);
@@ -131,7 +135,7 @@ function submit() {
 
     if (isEditing.value) {
         router.put(
-            `/dashboard/projects/${form.value.id}`,
+            projectUpdateRoute(form.value.id).url,
             {
                 name: form.value.name.trim(),
                 company_name: form.value.company_name.trim(),
@@ -157,7 +161,7 @@ function submit() {
         );
     } else {
         router.post(
-            '/dashboard/projects',
+            projectsRoute().url,
             {
                 name: form.value.name.trim(),
                 company_name: form.value.company_name.trim(),
@@ -189,7 +193,7 @@ function toggleActive(project: Project) {
     rowProcessing.value = project.id;
     rowError.value = '';
     router.put(
-        `/dashboard/projects/${project.id}`,
+        projectUpdateRoute(project.id).url,
         {
             name: project.name,
             company_name: project.company_name ?? '',
@@ -236,7 +240,7 @@ function deleteProject() {
     rowProcessing.value = id;
     rowError.value = '';
     deleteErrors.value = {};
-    router.delete(`/dashboard/projects/${id}`, {
+    router.delete(projectDeleteRoute(id).url, {
         preserveState: true,
         onSuccess: () => {
             deleteDialogOpen.value = false;
@@ -442,7 +446,10 @@ function deleteProject() {
             </div>
         </AppPage>
 
-        <Dialog v-model:open="deleteDialogOpen">
+        <Dialog
+            :open="deleteDialogOpen"
+            @update:open="rowProcessing === null && (deleteDialogOpen = $event)"
+        >
             <FormDialog
                 :errors="deleteErrors"
                 @close-auto-focus="restoreDeleteFocus"
@@ -477,7 +484,10 @@ function deleteProject() {
         </Dialog>
 
         <!-- Create / Edit Dialog -->
-        <Dialog v-model:open="dialogOpen">
+        <Dialog
+            :open="dialogOpen"
+            @update:open="!processing && (dialogOpen = $event)"
+        >
             <FormDialog :errors="errors" class="sm:max-w-md">
                 <template #header
                     ><DialogHeader>

@@ -1,17 +1,38 @@
-import { defineConfigWithVueTs, vueTsConfigs } from '@vue/eslint-config-typescript';
 import prettier from 'eslint-config-prettier/flat';
-import importPlugin from 'eslint-plugin-import';
+import consistentTypeSpecifierStyle from 'eslint-plugin-import-x/rules/consistent-type-specifier-style';
+import importOrder from 'eslint-plugin-import-x/rules/order';
 import vue from 'eslint-plugin-vue';
+import tseslint from 'typescript-eslint';
+import vueParser from 'vue-eslint-parser';
 
-export default defineConfigWithVueTs(
+export default tseslint.config(
     vue.configs['flat/essential'],
-    vueTsConfigs.recommended,
+    ...tseslint.configs.recommended.map((config) => ({
+        ...config,
+        files: ['**/*.ts', '**/*.tsx', '**/*.vue'],
+    })),
     {
+        files: ['**/*.vue'],
+        languageOptions: {
+            parser: vueParser,
+            parserOptions: { parser: tseslint.parser, extraFileExtensions: ['.vue'] },
+        },
+    },
+    {
+        files: ['**/*.ts', '**/*.tsx', '**/*.vue'],
         plugins: {
-            import: importPlugin,
+            '@typescript-eslint': tseslint.plugin,
+            // Load only enabled rules: minimatch 11 removed makeRe, used by
+            // the plugin's unused no-internal-modules rule and barrel export.
+            'import-x': {
+                rules: {
+                    order: importOrder,
+                    'consistent-type-specifier-style': consistentTypeSpecifierStyle,
+                },
+            },
         },
         settings: {
-            'import/resolver': {
+            'import-x/resolver': {
                 typescript: {
                     alwaysTryTypes: true,
                     project: './tsconfig.json',
@@ -29,7 +50,7 @@ export default defineConfigWithVueTs(
                     fixStyle: 'separate-type-imports',
                 },
             ],
-            'import/order': [
+            'import-x/order': [
                 'error',
                 {
                     groups: ['builtin', 'external', 'internal', 'parent', 'sibling', 'index'],
@@ -39,7 +60,7 @@ export default defineConfigWithVueTs(
                     },
                 },
             ],
-            'import/consistent-type-specifier-style': [
+            'import-x/consistent-type-specifier-style': [
                 'error',
                 'prefer-top-level',
             ],
@@ -50,8 +71,6 @@ export default defineConfigWithVueTs(
             'vendor',
             'node_modules',
             'public',
-            'storage/**',
-            '.local/**',
             'bootstrap/ssr',
             'tailwind.config.js',
             'vite.config.ts',

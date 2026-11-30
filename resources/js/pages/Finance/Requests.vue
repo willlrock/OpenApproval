@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { router, Link } from '@inertiajs/vue3';
+import { router, Link, usePage } from '@inertiajs/vue3';
 import {
     Banknote,
     CreditCard,
     Calendar,
     ArrowRight,
+    FileDown,
     FileText,
     FilterX,
 } from 'lucide-vue-next';
@@ -13,6 +14,9 @@ import FilterBar from '@/components/FilterBar.vue';
 import type { FilterField } from '@/components/FilterBar.vue';
 import AppPage from '@/components/patterns/AppPage.vue';
 import ContentState from '@/components/patterns/ContentState.vue';
+import ListLoadError from '@/components/patterns/ListLoadError.vue';
+import ListPagination from '@/components/patterns/ListPagination.vue';
+import ListResultCount from '@/components/patterns/ListResultCount.vue';
 import MoneyAmount from '@/components/patterns/MoneyAmount.vue';
 import PageHeader from '@/components/patterns/PageHeader.vue';
 import SupplierInfo from '@/components/patterns/SupplierInfo.vue';
@@ -22,12 +26,14 @@ import { Card, CardContent } from '@/components/ui/card';
 import { useListFeedback } from '@/composables/useListFeedback';
 import AppLayout from '@/layouts/AppLayout.vue';
 import { requestDetailHref } from '@/lib/request-detail';
-import type { BreadcrumbItem } from '@/types';
+import { RequestStatus } from '@/lib/requestLabels';
+import { requestListBreadcrumbs } from '@/lib/requestLists';
+import { paymentProgress } from '@/lib/requestMoney';
+import { requests as financeRequestsRoute } from '@/routes/finance';
+import { exportMethod as tranchesExportRoute } from '@/routes/finance/tranches';
+import type { BreadcrumbItem, ProjectOption } from '@/types';
 
-interface Project {
-    id: number;
-    name: string;
-}
+type Project = ProjectOption;
 interface RequestRow {
     id: number;
     name: string;
@@ -43,6 +49,10 @@ interface RequestRow {
     tranches_total: number;
     tranches_paid: number;
     tranches_pending: number;
+    tranches_cash_ready: number;
+    tranches_cash_disputed: number;
+    paid_amount: number;
+    tranches_failed: number;
 }
 
 const props = defineProps<{
@@ -57,10 +67,9 @@ const props = defineProps<{
     role: string;
 }>();
 
-const breadcrumbs: BreadcrumbItem[] = [
-    { title: 'Обзор', href: '/dashboard' },
-    { title: 'Оплаты', href: '/finance/requests' },
-];
+const breadcrumbs: BreadcrumbItem[] = requestListBreadcrumbs(
+    financeRequestsRoute().url,
+);
 
 const search = ref(props.filters.search ?? '');
 const projectId = ref(props.filters.project_id ?? 'all');
@@ -70,9 +79,12 @@ const transactionType = ref(props.filters.transaction_type ?? 'all');
 // Бухгалтер заблокирован на перечислениях; казначей и админы могут переключать тип оплаты.
 const canFilterType = computed(() => props.role !== 'accountant');
 
+const filtersBar = ref<InstanceType<typeof FilterBar> | null>(null);
+
 function applyFilters() {
+    filtersBar.value?.cancelPending();
     router.get(
-        '/finance/requests',
+        financeRequestsRoute().url,
         {
             search: search.value || undefined,
             project_id:
@@ -103,17 +115,20 @@ const hasActiveFilters = computed(
 );
 
 function resetFilters() {
+    filtersBar.value?.cancelPending();
     search.value = '';
     projectId.value = 'all';
     trancheStatus.value = 'all';
     transactionType.value = 'all';
-    router.get('/finance/requests', {}, { preserveState: true, replace: true });
+    router.get(
+        financeRequestsRoute().url,
+        {},
+        { preserveState: true, replace: true },
+    );
 }
 
-function openRequest(id: number) {
-    const back = window.location.pathname + window.location.search;
-    router.visit(requestDetailHref(id, 'payments', back));
-}
+const page = usePage();
+const paymentHref = (id: number) => requestDetailHref(id, 'payments', page.url);
 
 const roleLabel = computed(() => {
     if (props.role === 'treasurer') return 'Казначей · Наличные и перечисление';
@@ -122,13 +137,21 @@ const roleLabel = computed(() => {
 });
 
 function trancheProgress(req: RequestRow) {
-    if (req.tranches_total === 0) return 0;
-    return Math.round((req.tranches_paid / req.tranches_total) * 100);
+    return paymentProgress(req.paid_amount, req.total_price);
 }
 
 function statusLabel(req: RequestRow) {
-    if (req.status === 'paid')
+    if (req.tranches_cash_disputed > 0)
+        return { label: 'Выдача оспорена', variant: 'destructive' as const };
+    if (req.status === RequestStatus.PAID)
         return { label: 'Оплачено', variant: 'default' as const };
+    if (req.tranches_cash_ready > 0)
+        return { label: 'Готово к выдаче', variant: 'secondary' as const };
+    if (req.tranches_failed > 0 && req.tranches_pending === 0)
+        return {
+            label: 'Есть отказ в оплате',
+            variant: 'destructive' as const,
+        };
     if (req.tranches_total > 0 && req.tranches_paid > 0)
         return { label: 'Частично', variant: 'secondary' as const };
     return { label: 'Ожидает оплаты', variant: 'outline' as const };
@@ -138,7 +161,7 @@ const filterFields = computed<FilterField[]>(() => [
         key: 'search',
         label: 'Поиск',
         type: 'search',
-        placeholder: 'ID, название, поставщик',
+        placeholder: 'ID, название, поставщик, автор',
     },
     {
         key: 'project_id',
@@ -157,6 +180,8 @@ const filterFields = computed<FilterField[]>(() => [
         options: [
             { value: 'all', label: 'Все статусы' },
             { value: 'pending', label: 'Ожидает оплаты' },
+            { value: 'cash_ready', label: 'Готово к выдаче' },
+            { value: 'cash_disputed', label: 'Выдача оспорена' },
             { value: 'paid', label: 'Оплачен' },
             { value: 'failed', label: 'Оплата отклонена' },
         ],
@@ -189,8 +214,9 @@ const filterValues = computed({
         transactionType.value = values.transaction_type;
     },
 });
-const { loading: listLoading, error: listError } =
-    useListFeedback('/finance/requests');
+const { loading: listLoading, error: listError } = useListFeedback(
+    financeRequestsRoute().url,
+);
 </script>
 
 <template>
@@ -198,32 +224,22 @@ const { loading: listLoading, error: listError } =
         <AppPage>
             <!-- Header -->
             <PageHeader title="Оплаты" :description="roleLabel"
-                ><template #meta
-                    ><ContentState
-                        v-if="listLoading"
-                        kind="loading"
-                        layout="inline"
-                        message="Обновление списка…"
-                    />
-                    <p v-else role="status">
-                        Найдено: {{ requests.total }}
-                    </p></template
-                ></PageHeader
-            >
-
-            <ContentState
-                v-if="listError"
-                kind="error"
-                layout="notice"
-                :message="listError"
                 ><template #actions
-                    ><Button variant="outline" @click="applyFilters"
-                        >Повторить</Button
+                    ><Button variant="outline" class="gap-2" as-child
+                        ><a :href="tranchesExportRoute().url" download
+                            ><FileDown class="h-4 w-4" />Транши в Excel</a
+                        ></Button
                     ></template
-                ></ContentState
-            >
+                ><template #meta
+                    ><ListResultCount
+                        :loading="listLoading"
+                        :total="requests.total" /></template
+            ></PageHeader>
+
+            <ListLoadError :message="listError" @retry="applyFilters" />
             <!-- Filters -->
             <FilterBar
+                ref="filtersBar"
                 v-model:values="filterValues"
                 :fields="filterFields"
                 @apply="applyFilters"
@@ -232,140 +248,179 @@ const { loading: listLoading, error: listError } =
 
             <!-- Request cards -->
             <div class="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-                <Card
+                <Link
                     v-for="req in requests.data"
                     :key="req.id"
-                    role="link"
-                    tabindex="0"
+                    :href="paymentHref(req.id)"
                     :aria-label="'Открыть оплату: ' + req.name"
-                    @keydown.enter="openRequest(req.id)"
-                    class="group cursor-pointer transition-colors hover:border-primary/30"
-                    @click="openRequest(req.id)"
+                    class="group block min-w-0 rounded-xl focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                    <CardContent class="pt-5">
-                        <!-- Top: ID + status -->
-                        <div class="mb-3 flex items-center justify-between">
-                            <span
-                                class="font-mono text-xs text-muted-foreground"
-                                >#{{ req.id }}</span
-                            >
-                            <Badge :variant="statusLabel(req).variant">
-                                {{ statusLabel(req).label }}
-                            </Badge>
-                        </div>
-
-                        <!-- Name -->
-                        <p
-                            class="mb-1 line-clamp-2 min-h-10 text-sm font-medium break-words text-foreground"
-                        >
-                            {{ req.name }}
-                        </p>
-
-                        <!-- Project + applicant -->
-                        <div class="mb-3 text-xs text-muted-foreground">
-                            <span v-if="req.project">{{ req.project }}</span>
-                            <span v-if="req.project && req.applicant"> · </span>
-                            <span v-if="req.applicant">{{
-                                req.applicant
-                            }}</span>
-                        </div>
-
-                        <!-- Amount + type -->
-                        <div class="mb-3 flex items-center justify-between">
-                            <p class="text-lg font-bold text-foreground">
-                                <MoneyAmount
-                                    :amount="req.total_price"
-                                    :currency="req.currency"
-                                />
-                            </p>
-                            <span
-                                class="flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground"
-                            >
-                                <Banknote
-                                    v-if="req.transaction_type === 'cash'"
-                                    class="h-3 w-3"
-                                />
-                                <CreditCard v-else class="h-3 w-3" />
-                                {{
-                                    req.transaction_type === 'cash'
-                                        ? 'Наличные'
-                                        : 'Перевод'
-                                }}
-                            </span>
-                        </div>
-
-                        <!-- Supplier -->
-                        <div
-                            v-if="req.supplier_name"
-                            class="mb-3 flex items-center gap-1 text-xs text-muted-foreground"
-                        >
-                            <FileText
-                                class="h-3 w-3 shrink-0"
-                                aria-hidden="true"
-                            /><SupplierInfo :name="req.supplier_name" compact />
-                        </div>
-
-                        <!-- Tranches progress -->
-                        <div v-if="req.tranches_total > 0" class="mb-3">
-                            <div
-                                class="mb-1 flex items-center justify-between text-xs"
-                            >
-                                <span class="text-muted-foreground"
-                                    >Транши</span
+                    <Card
+                        class="h-full transition-colors group-hover:border-primary/30"
+                    >
+                        <CardContent class="pt-5">
+                            <!-- Top: ID + status -->
+                            <div class="mb-3 flex items-center justify-between">
+                                <span
+                                    class="font-mono text-xs text-muted-foreground"
+                                    >#{{ req.id }}</span
                                 >
-                                <span>
-                                    <span
-                                        class="font-medium text-emerald-600"
-                                        >{{ req.tranches_paid }}</span
-                                    >
-                                    <span class="text-muted-foreground">
-                                        / {{ req.tranches_total }}</span
-                                    >
+                                <Badge :variant="statusLabel(req).variant">
+                                    {{ statusLabel(req).label }}
+                                </Badge>
+                            </div>
+
+                            <!-- Name -->
+                            <p
+                                class="mb-1 line-clamp-2 min-h-10 text-sm font-medium break-words text-foreground"
+                            >
+                                {{ req.name }}
+                            </p>
+
+                            <!-- Project + applicant -->
+                            <div class="mb-3 text-xs text-muted-foreground">
+                                <span v-if="req.project">{{
+                                    req.project
+                                }}</span>
+                                <span v-if="req.project && req.applicant">
+                                    ·
+                                </span>
+                                <span v-if="req.applicant">{{
+                                    req.applicant
+                                }}</span>
+                            </div>
+
+                            <!-- Amount + type -->
+                            <div class="mb-3 flex items-center justify-between">
+                                <p class="text-lg font-bold text-foreground">
+                                    <MoneyAmount
+                                        :amount="req.total_price"
+                                        :currency="req.currency"
+                                    />
+                                </p>
+                                <span
+                                    class="flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground"
+                                >
+                                    <Banknote
+                                        v-if="req.transaction_type === 'cash'"
+                                        class="h-3 w-3"
+                                    />
+                                    <CreditCard v-else class="h-3 w-3" />
+                                    {{
+                                        req.transaction_type === 'cash'
+                                            ? 'Наличные'
+                                            : 'Перевод'
+                                    }}
                                 </span>
                             </div>
-                            <div class="h-1.5 rounded-full bg-muted">
-                                <div
-                                    class="h-1.5 rounded-full transition-all"
-                                    :class="
-                                        trancheProgress(req) === 100
-                                            ? 'bg-emerald-500'
-                                            : 'bg-amber-500'
-                                    "
-                                    :style="{
-                                        width: trancheProgress(req) + '%',
-                                    }"
+
+                            <!-- Supplier -->
+                            <div
+                                v-if="req.supplier_name"
+                                class="mb-3 flex items-center gap-1 text-xs text-muted-foreground"
+                            >
+                                <FileText
+                                    class="h-3 w-3 shrink-0"
+                                    aria-hidden="true"
+                                /><SupplierInfo
+                                    :name="req.supplier_name"
+                                    compact
                                 />
                             </div>
-                        </div>
-                        <div v-else class="mb-3 text-xs text-muted-foreground">
-                            Единовременная оплата
-                        </div>
 
-                        <!-- Footer: deadline + action -->
-                        <div
-                            class="flex items-center justify-between border-t border-border pt-3"
-                        >
-                            <span
-                                v-if="req.deadline_date"
-                                class="flex items-center gap-1 text-xs text-muted-foreground"
-                            >
-                                <Calendar class="h-3 w-3" />
-                                {{ req.deadline_date }}
-                            </span>
-                            <span
+                            <!-- Tranches progress -->
+                            <div v-if="req.tranches_total > 0" class="mb-3">
+                                <p class="mb-2 text-xs text-muted-foreground">
+                                    Оплачено
+                                    <MoneyAmount
+                                        :amount="req.paid_amount"
+                                        :currency="req.currency"
+                                    />
+                                    · {{ trancheProgress(req) }}%
+                                </p>
+                                <div
+                                    class="mb-1 flex items-center justify-between text-xs"
+                                >
+                                    <span class="text-muted-foreground"
+                                        >Транши</span
+                                    >
+                                    <span>
+                                        <span
+                                            class="font-medium text-emerald-700 dark:text-emerald-400"
+                                            >{{ req.tranches_paid }}</span
+                                        >
+                                        <span class="text-muted-foreground">
+                                            / {{ req.tranches_total }}</span
+                                        >
+                                    </span>
+                                </div>
+                                <p
+                                    v-if="req.tranches_cash_ready"
+                                    class="mb-2 text-xs text-blue-700 dark:text-blue-400"
+                                >
+                                    Готово к выдаче:
+                                    {{ req.tranches_cash_ready }}
+                                </p>
+                                <p
+                                    v-if="req.tranches_failed"
+                                    class="mb-2 text-xs text-red-700 dark:text-red-400"
+                                >
+                                    Отклонено траншей: {{ req.tranches_failed }}
+                                </p>
+                                <div
+                                    class="h-1.5 rounded-full bg-muted"
+                                    role="progressbar"
+                                    :aria-valuenow="trancheProgress(req)"
+                                    aria-valuemin="0"
+                                    aria-valuemax="100"
+                                    :aria-label="`Оплачено по заявке ${req.name}`"
+                                >
+                                    <div
+                                        class="h-1.5 rounded-full transition-all"
+                                        :class="
+                                            trancheProgress(req) === 100
+                                                ? 'bg-emerald-500'
+                                                : 'bg-amber-500'
+                                        "
+                                        :style="{
+                                            width: trancheProgress(req) + '%',
+                                        }"
+                                    />
+                                </div>
+                            </div>
+                            <div
                                 v-else
-                                class="text-xs text-muted-foreground"
-                                >{{ req.created_at }}</span
+                                class="mb-3 text-xs text-muted-foreground"
                             >
+                                Единовременная оплата
+                            </div>
 
-                            <span
-                                class="flex items-center gap-1 text-xs font-medium text-primary opacity-0 transition-opacity group-hover:opacity-100"
+                            <!-- Footer: deadline + action -->
+                            <div
+                                class="flex items-center justify-between border-t border-border pt-3"
                             >
-                                Открыть <ArrowRight class="h-3 w-3" />
-                            </span>
-                        </div>
-                    </CardContent>
-                </Card>
+                                <span
+                                    v-if="req.deadline_date"
+                                    class="flex items-center gap-1 text-xs text-muted-foreground"
+                                >
+                                    <Calendar class="h-3 w-3" />
+                                    {{ req.deadline_date }}
+                                </span>
+                                <span
+                                    v-else
+                                    class="text-xs text-muted-foreground"
+                                    >{{ req.created_at }}</span
+                                >
+
+                                <span
+                                    class="flex items-center gap-1 text-xs font-medium text-primary sm:opacity-0 sm:transition-opacity sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100"
+                                >
+                                    Открыть <ArrowRight class="h-3 w-3" />
+                                </span>
+                            </div>
+                        </CardContent>
+                    </Card>
+                </Link>
             </div>
 
             <!-- Empty -->
@@ -390,28 +445,12 @@ const { loading: listLoading, error: listError } =
             </ContentState>
 
             <!-- Pagination -->
-            <div
-                v-if="requests.last_page > 1"
-                class="flex justify-center gap-1"
-            >
-                <template v-for="link in requests.links" :key="link.label">
-                    <Link
-                        v-if="link.url"
-                        :href="link.url"
-                        preserve-scroll
-                        preserve-state
-                        class="rounded px-3 py-1.5 text-xs font-medium transition-colors"
-                        :class="
-                            link.active
-                                ? 'bg-primary text-primary-foreground'
-                                : 'border border-border bg-card text-muted-foreground hover:bg-accent'
-                        "
-                    >
-                        <span />
-                        <span v-html="link.label"
-                    /></Link>
-                </template>
-            </div>
+            <ListPagination
+                :paginator="requests"
+                label="Страницы оплат"
+                preserve-state
+                preserve-scroll
+            />
         </AppPage>
     </AppLayout>
 </template>

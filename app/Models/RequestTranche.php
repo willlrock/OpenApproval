@@ -2,11 +2,17 @@
 
 namespace App\Models;
 
+use App\Support\RequestStatus;
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
+/**
+ * @property \Illuminate\Support\Carbon|\Carbon\CarbonImmutable|null $promised_date
+ * @property string|null $payment_proof_telegram_id
+ */
 class RequestTranche extends Model
 {
+    protected $hidden = ['cash_handover'];
+
     protected $fillable = [
         'approval_request_id',
         'amount',
@@ -19,6 +25,7 @@ class RequestTranche extends Model
         'payment_proof_telegram_id',
         'paid_at',
         'promised_date',
+        'cash_handover',
     ];
 
     protected $casts = [
@@ -27,12 +34,28 @@ class RequestTranche extends Model
         'promised_date' => 'date',
         'amount' => 'decimal:2',
         'percent' => 'decimal:2',
+        'cash_handover' => 'array',
     ];
 
+    /** Compare the complete editable snapshot, including changes within one second. */
+    public function stateToken(): string
+    {
+        return hash('sha256', json_encode($this->only([
+            'id', 'status', 'amount', 'due_date', 'promised_date', 'paid_at',
+            'comment', 'failure_reason', 'payment_proof', 'payment_proof_telegram_id', 'updated_at', 'cash_handover',
+        ]), JSON_THROW_ON_ERROR));
+    }
+
+    /**
+     * @template TModel of \Illuminate\Database\Eloquent\Model
+     *
+     * @param  \Illuminate\Database\Eloquent\Builder<TModel>  $query
+     * @return \Illuminate\Database\Eloquent\Builder<TModel>
+     */
     public function scopeUnpaid($query)
     {
         return $query->where('request_tranches.status', '!=', 'paid')
-            ->whereHas('approvalRequest', fn ($r) => $r->financial()->where('status', 'approved'));
+            ->whereHas('approvalRequest', fn ($r) => (new ApprovalRequest)->scopeFinancial($r)->where('status', RequestStatus::APPROVED));
     }
 
     public static function effectiveDeadlineSql(): string
@@ -40,12 +63,19 @@ class RequestTranche extends Model
         return 'COALESCE(request_tranches.due_date, (SELECT deadline_date FROM approval_requests WHERE approval_requests.id = request_tranches.approval_request_id))';
     }
 
+    /**
+     * @template TModel of \Illuminate\Database\Eloquent\Model
+     *
+     * @param  \Illuminate\Database\Eloquent\Builder<TModel>  $query
+     * @return \Illuminate\Database\Eloquent\Builder<TModel>
+     */
     public function scopeOverdue($query)
     {
-        return $query->unpaid()->whereRaw('DATE('.self::effectiveDeadlineSql().') < ?', [today()->toDateString()]);
+        return $this->scopeUnpaid($query)->whereRaw('DATE('.self::effectiveDeadlineSql().') < ?', [today()->toDateString()]);
     }
 
-    public function approvalRequest(): BelongsTo
+    /** @return \Illuminate\Database\Eloquent\Relations\BelongsTo<ApprovalRequest, $this> */
+    public function approvalRequest(): \Illuminate\Database\Eloquent\Relations\BelongsTo
     {
         return $this->belongsTo(ApprovalRequest::class);
     }

@@ -10,7 +10,7 @@ class ApprovalNotificationMessage
     public function pages(ApprovalRequest $request, string $lang, bool $first = false): array
     {
         $request->loadMissing(['project', 'applicant', 'items', 'tranches']);
-        $money = fn ($value) => number_format((float) $value, 2, '.', ' ');
+        $money = fn ($value) => \App\Support\TelegramFormat::amount($value);
         $lines = [];
         $add = function (string $key, array $params = []) use (&$lines, $lang) {
             // Translate labels before inserting user content; escape each chunk below.
@@ -22,8 +22,8 @@ class ApprovalNotificationMessage
         };
         $add($first ? 'bot.notify_new_request' : 'bot.notify_passed', ['id' => $request->id, 'level' => $request->expected_approval_level]);
         $lines[] = '';
-        $add('bot.notify_project', ['name' => $request->project?->name ?? '—']);
-        $add('bot.notify_applicant', ['name' => $request->applicant?->full_name ?? '—']);
+        $add('bot.notify_project', ['name' => $request->project->name ?? '—']);
+        $add('bot.notify_applicant', ['name' => $request->applicant->full_name ?? '—']);
         $add('bot.notify_phone', ['phone' => $request->applicant?->phone ?: __('bot.notify_phone_not_set', [], $lang)]);
         $add('bot.notify_name', ['name' => $request->name]);
         if ($request->supplier_name) {

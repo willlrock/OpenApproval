@@ -35,11 +35,11 @@ test('approved amounts are immutable while an unchanged tranche can be paid once
     $user->projects()->attach($request->project_id);
     $tranche = $request->tranches()->create(['amount' => 1000, 'percent' => 100, 'status' => 'pending']);
     $url = route('finance.tranches.update', [$request->id, $tranche->id]);
-    $this->actingAs($user)->put($url, ['status' => 'paid', 'amount' => 2500])->assertSessionHasErrors('amount');
+    $this->actingAs($user)->put($url, ['status' => 'paid', 'amount' => 2500, 'state_token' => $tranche->stateToken()])->assertSessionHasErrors('amount');
     expect((float) $tranche->fresh()->amount)->toBe(1000.0)->and($request->fresh()->status)->toBe('approved');
-    $this->put($url, ['status' => 'paid', 'amount' => 1000])->assertSessionHasNoErrors();
+    $this->put($url, ['status' => 'paid', 'amount' => 1000, 'state_token' => $tranche->stateToken()])->assertSessionHasNoErrors();
     expect($request->fresh()->status)->toBe('paid');
-    $this->put($url, ['status' => 'pending'])->assertSessionHasErrors('status');
+    $this->put($url, ['status' => 'pending', 'state_token' => $tranche->fresh()->stateToken()])->assertSessionHasErrors('status');
     expect($tranche->fresh()->status)->toBe('paid');
 });
 
@@ -47,7 +47,7 @@ test('a payment schedule that differs from the budget cannot be marked paid', fu
     $user = makeUserWithRole('admin');
     $request = securedRequest($user);
     $tranche = $request->tranches()->create(['amount' => 900, 'percent' => 100, 'status' => 'pending']);
-    $this->actingAs($user)->put(route('finance.tranches.update', [$request->id, $tranche->id]), ['status' => 'paid'])->assertSessionHasErrors('amount');
+    $this->actingAs($user)->put(route('finance.tranches.update', [$request->id, $tranche->id]), ['status' => 'paid', 'state_token' => $tranche->stateToken()])->assertSessionHasErrors('amount');
     expect($tranche->fresh()->status)->toBe('pending');
 });
 
@@ -187,8 +187,8 @@ test('supply director dashboard exposes all projects and request types', functio
     }
     $this->get(route('dashboard'))->assertOk()->assertInertia(fn ($page) => $page
         ->where('stats.totalRequests', 6)
-        ->where('currencySums.UZS', fn ($sum) => (float) $sum === 5000.0)
-        ->has('recentRequests', 5)
+        ->where('financialSummary.UZS.approved', fn ($sum) => (float) $sum === 5000.0)
+        ->where('charts.moneyByMonth.UZS.approved', fn ($months) => (float) collect($months)->sum() === 5000.0)
         ->where('projectStats', fn ($stats) => collect($stats)->firstWhere('id', $project->id)['total_count'] === 5));
 });
 
@@ -232,18 +232,18 @@ test('a new payment promise cannot hide the original overdue obligation', functi
     $original = today()->subDays(2)->toDateString();
     $tranche = $request->tranches()->create(['amount' => 1000, 'percent' => 100, 'status' => 'pending', 'due_date' => $original]);
     $url = route('finance.tranches.update', [$request->id, $tranche->id]);
-    $this->actingAs($user)->put($url, ['status' => 'pending', 'due_date' => today()->addDays(5)->format('d.m.Y')])->assertSessionHasErrors('due_date');
+    $this->actingAs($user)->put($url, ['status' => 'pending', 'state_token' => $tranche->stateToken(), 'due_date' => today()->addDays(5)->format('d.m.Y')])->assertSessionHasErrors('due_date');
     $promise = today()->addDays(5)->toDateString();
-    $this->put($url, ['status' => 'pending', 'promised_date' => $promise])->assertSessionHasErrors('reschedule_reason');
-    $this->put($url, ['status' => 'pending', 'promised_date' => $promise, 'reschedule_reason' => 'Ожидаем поступление средств'])->assertSessionHasNoErrors();
+    $this->put($url, ['status' => 'pending', 'state_token' => $tranche->stateToken(), 'promised_date' => $promise])->assertSessionHasErrors('reschedule_reason');
+    $this->put($url, ['status' => 'pending', 'state_token' => $tranche->stateToken(), 'promised_date' => $promise, 'reschedule_reason' => 'Ожидаем поступление средств'])->assertSessionHasNoErrors();
     expect($tranche->fresh()->due_date->toDateString())->toBe($original)
         ->and($tranche->fresh()->promised_date->toDateString())->toBe($promise)
         ->and(ApprovalRequest::overduePayment()->whereKey($request->id)->exists())->toBeTrue();
     $this->assertDatabaseHas('tranche_deadline_changes', ['request_tranche_id' => $tranche->id, 'user_id' => $user->id, 'promised_date' => $promise, 'reason' => 'Ожидаем поступление средств']);
     $metrics = app(\App\Services\DashboardMetrics::class)->forUser($user);
     expect((float) $metrics['financialSummary']['UZS']['overdue'])->toBe(1000.0);
-    $this->put($url, ['status' => 'pending', 'promised_date' => null])->assertSessionHasErrors('reschedule_reason');
-    $this->put($url, ['status' => 'paid'])->assertSessionHasNoErrors();
+    $this->put($url, ['status' => 'pending', 'state_token' => $tranche->fresh()->stateToken(), 'promised_date' => null])->assertSessionHasErrors('reschedule_reason');
+    $this->put($url, ['status' => 'paid', 'state_token' => $tranche->fresh()->stateToken()])->assertSessionHasNoErrors();
     expect($tranche->fresh()->paid_at)->not->toBeNull()->and($request->fresh()->status)->toBe('paid');
-    $this->put($url, ['status' => 'paid', 'promised_date' => null, 'reschedule_reason' => 'Reset'])->assertSessionHasErrors('status');
+    $this->put($url, ['status' => 'paid', 'state_token' => $tranche->fresh()->stateToken(), 'promised_date' => null, 'reschedule_reason' => 'Reset'])->assertSessionHasErrors('status');
 });

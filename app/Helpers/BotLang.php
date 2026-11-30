@@ -13,6 +13,7 @@ class BotLang
     public static function getLang(Nutgram $bot): string
     {
         $user = User::where('telegram_id', $bot->userId())->value('lang');
+
         return $user ?? 'ru';
     }
 
@@ -22,6 +23,7 @@ class BotLang
     public static function t(Nutgram $bot, string $key, array $replace = []): string
     {
         $lang = self::getLang($bot);
+
         return __($key, $replace, $lang);
     }
 

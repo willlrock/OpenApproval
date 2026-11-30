@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import { parse, compileScript } from '@vue/compiler-sfc';
 import ts from 'typescript';
 import * as Vue from 'vue';
+import { createAppModuleLoader } from './Support/app-modules.mjs';
 
 const require = createRequire(import.meta.url);
 const componentSource = readFileSync(
@@ -35,10 +36,27 @@ function editor(data, response) {
             };
         if (name === '@/lib/draftValidation') return { validateDraft };
         if (name === '@/lib/draftInputs') return draftInputs;
-        if (name.startsWith('@/')) return {};
+        if (name === '@/lib/requestMoney') return requestMoney;
+        if (name === '@/composables/useRemoteOptions') return {
+            useRemoteOptions: (initial) => ({ options: Vue.shallowRef(initial), loading: Vue.ref(false), error: Vue.ref(''), search() {}, load() {}, cancel() {}, retry() {} }),
+        };
+        if (name.startsWith('@/')) return appModules(name) ?? {};
         return require(name);
     };
+    let appModules;
     const module = { exports: {} };
+    const pageFetch = async (...args) => {
+        calls.push(args);
+        return response(...args);
+    };
+    const pageDocument = {
+        cookie: '',
+        getElementById: (id) => ({
+            focus: () => focused.push(id),
+            scrollIntoView() {},
+        }),
+    };
+    appModules = createAppModuleLoader({ fetch: pageFetch, document: pageDocument });
     new Function(
         'require',
         'module',
@@ -53,17 +71,8 @@ function editor(data, response) {
         fakeRequire,
         module,
         module.exports,
-        async (...args) => {
-            calls.push(args);
-            return response(...args);
-        },
-        {
-            cookie: '',
-            getElementById: (id) => ({
-                focus: () => focused.push(id),
-                scrollIntoView() {},
-            }),
-        },
+        pageFetch,
+        pageDocument,
         { removeItem() {}, setItem() {} },
         () => 0,
         () => {},
@@ -112,14 +121,14 @@ const draftInputsCode = ts.transpileModule(
         },
     },
 ).outputText;
-const draftInputs = await import(
-    'data:text/javascript;base64,' +
-        Buffer.from(draftInputsCode).toString('base64')
-);
-const validationCode = code.replace(
+const requestMoneyCode = ts.transpileModule(readFileSync(new URL('../resources/js/lib/requestMoney.ts', import.meta.url), 'utf8'), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
+const requestMoneyUrl = 'data:text/javascript;base64,' + Buffer.from(requestMoneyCode).toString('base64');
+const requestMoney = await import(requestMoneyUrl);
+const draftInputsUrl = 'data:text/javascript;base64,' + Buffer.from(draftInputsCode.replace('./requestMoney', requestMoneyUrl)).toString('base64');
+const draftInputs = await import(draftInputsUrl);
+const validationCode = code.replace('./requestMoney', requestMoneyUrl).replace(
     './draftInputs',
-    'data:text/javascript;base64,' +
-        Buffer.from(draftInputsCode).toString('base64'),
+    draftInputsUrl,
 );
 const { validateDraft } = await import(
     'data:text/javascript;base64,' +
@@ -146,6 +155,13 @@ const valid = () => ({
 });
 const selectedFiles = (...files) => ({ target: { files, value: 'selected' } });
 const photo = (name = 'photo.png') => new File(['image'], name, { type: 'image/png' });
+
+test('draft validation accepts a payment matching decimal half-cent rounding', () => {
+    const p = valid();
+    p.items = [{ name: 'Fractional quantity', quantity: '0.7', price_per_unit: '0.05' }];
+    p.tranches = [{ amount: '0.04', due_date: '2026-09-16', comment: '' }];
+    assert.deepEqual(validateDraft(p, context), {});
+});
 
 test('failed upload survives autosave and blocks review and submit until retry succeeds', async () => {
     let fail = true;
@@ -208,9 +224,7 @@ test('explicit removal resolves a failed upload and unload warns before that rem
     const e = editor(valid(), async () => { throw Error('Сеть недоступна'); });
     e.state.upload(selectedFiles(photo()));
     await flush();
-    let warned = false;
-    e.state.leave({ preventDefault() { warned = true; } });
-    assert.equal(warned, true);
+    assert.notEqual(e.state.leaveQuestion(), null);
     e.state.discardUpload(e.state.pendingUploads.value[0].id);
     assert.equal(e.state.pendingUploads.value.length, 0);
     e.state.check();
@@ -274,12 +288,14 @@ test('valid check opens review and repeated submit sends only once', async () =>
     await flush();
     assert.equal(e.calls.length, 1);
     assert.ok(e.state.submitBlockReason.value);
+    assert.equal(e.state.leaveQuestion(), 'Заявка ещё отправляется. Уйти со страницы?');
     release({ ok: true, json: async () => ({ url: '/submitted' }) });
     await flush();
     e.state.submit();
     await flush();
     assert.equal(e.calls.length, 1);
     assert.deepEqual(e.visits, ['/submitted']);
+    assert.equal(e.state.leaveQuestion(), null);
 });
 test('server field rejection returns to form and preserves entered values', async () => {
     const e = editor(valid(), async () => ({
@@ -551,4 +567,67 @@ test('manually entered zero and negative quantities show errors and cannot open 
         await Vue.nextTick();
         assert.equal(e.state.error('items.0.quantity'), undefined);
     }
+});
+
+test('network save failure explains recovery in Russian and retry preserves the draft', async () => {
+    let offline = true;
+    const e = editor(valid(), () => {
+        if (offline) throw new TypeError('Failed to fetch');
+        return {
+            ok: true,
+            redirected: false,
+            json: async () => ({
+                version: 2,
+                updated_at: '2026-10-20T00:00:00Z',
+            }),
+        };
+    });
+    e.state.payload.value.items[0].name = 'Сохранить введённую позицию';
+    await e.state.enqueue(e.state.persist);
+    assert.equal(e.state.state.value, 'error');
+    assert.match(e.state.message.value, /Нет связи с сервером/);
+    assert.match(e.state.message.value, /повторите сохранение/);
+    assert.equal(
+        e.state.payload.value.items[0].name,
+        'Сохранить введённую позицию',
+    );
+    offline = false;
+    await e.state.enqueue(e.state.persist);
+    assert.equal(e.state.state.value, 'saved');
+    assert.equal(e.state.message.value, '');
+    assert.equal(e.calls.length, 2);
+});
+
+test('table preview leaves entered positions intact until explicitly applied', () => {
+    const e = editor(valid(), () => { throw Error('unexpected fetch'); });
+    const initial = JSON.parse(JSON.stringify(e.state.payload.value.items));
+    const imported = [{ name: 'Imported', quantity: '2', price_per_unit: '3.50', total_price: 7 }];
+    e.state.tableSuggestion.value = imported;
+    assert.deepEqual(e.state.payload.value.items, initial);
+    e.state.applyTable(false);
+    assert.deepEqual(e.state.payload.value.items, [...initial, ...imported]);
+    assert.equal(e.state.tableSuggestion.value, null);
+    e.state.tableSuggestion.value = imported;
+    e.state.applyTable(true);
+    assert.deepEqual(e.state.payload.value.items, imported);
+});
+
+test('table apply removes only the initial empty placeholder and respects the total limit', () => {
+    const e = editor(valid(), () => { throw Error('unexpected fetch'); });
+    const imported = [{name: 'New', quantity: '1', price_per_unit: '1'}];
+    e.state.payload.value.items = [{name: '', description: '', quantity: 1, price_per_unit: ''}];
+    e.state.tableSuggestion.value = imported;
+    e.state.applyTable(false);
+    assert.deepEqual(e.state.payload.value.items, imported);
+    const partial = {name: '', description: 'Keep this text', quantity: 1, price_per_unit: ''};
+    e.state.payload.value.items = [partial];
+    e.state.tableSuggestion.value = imported;
+    e.state.applyTable(false);
+    assert.equal(e.state.payload.value.items[0].description, 'Keep this text');
+    e.state.payload.value.items = Array.from({length: 100}, () => ({...imported[0]}));
+    e.state.tableSuggestion.value = imported;
+    e.state.applyTable(false);
+    assert.equal(e.state.payload.value.items.length, 100);
+    assert.ok(e.state.errors.value.items);
+    assert.deepEqual(e.state.tableSuggestion.value, imported);
 });

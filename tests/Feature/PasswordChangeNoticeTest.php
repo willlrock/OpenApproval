@@ -69,7 +69,7 @@ test('approving a requester enables web sign-in without changing their role', fu
     $bot = fakeBot();
     $admin = makeUserWithRole('superadmin');
     $requester = makeUserWithRole('requester', [
-        'phone' => '998900009902', 'password' => null, 'account_status' => 'pending',
+        'phone' => '998900009902', 'password' => null, 'account_status' => 'pending', 'title' => 'Инженер',
     ]);
     $project = makeProject('Requester access');
     $department = \App\Models\Department::create(['name' => 'Office', 'project_id' => $project->id]);
@@ -82,6 +82,7 @@ test('approving a requester enables web sign-in without changing their role', fu
 
     $password = session('temporary_credential.password');
     expect($requester->fresh()->role)->toBe('requester')
+        ->and($requester->fresh()->title)->toBe('Инженер')
         ->and($requester->fresh()->isApproved())->toBeTrue()
         ->and(Hash::check($password, $requester->fresh()->password))->toBeTrue()
         ->and($requester->fresh()->password_change_required)->toBeTrue()

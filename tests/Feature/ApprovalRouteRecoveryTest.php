@@ -129,7 +129,8 @@ test('route replacement preserves all request data payments documents and histor
     $children = [$item->fresh()->getAttributes(), $file->fresh()->getAttributes(), $payment->fresh()->getAttributes()];
     saveRecoveryRoute([$this->replacement->id]);
     expect($this->request->fresh()->status)->toBe('approval_paused')->and($this->request->approvals()->count())->toBe(2);
-    app(ApprovalRouteRecovery::class)->submit($this->request->id, $this->owner, recoveryInput());
+    $this->actingAs($this->owner)->post(route('requests.approval-route.submit', $this->request), recoveryInput())
+        ->assertRedirect(route('requests.detail', $this->request));
     $after = $this->request->fresh();
     expect($after->status)->toBe('pending_approval')->and($after->revision)->toBe(2)
         ->and($after->expected_approval_level)->toBe(1)->and(ApprovalRequest::count())->toBe(1)
@@ -161,8 +162,8 @@ test('authorization protects recovery GET and direct API writes including financ
     $this->actingAs($this->owner)->get(route('requests.approval-route.edit', $this->request))->assertOk();
     app(AccountActivation::class)->update($this->admin, $this->owner->id, false);
     expect(app(ApprovalRouteRecovery::class)->canRecover($this->request->fresh(), $this->owner))->toBeFalse();
-    $this->actingAs($this->admin)->put(route('requests.approval-route.save', $this->request), recoveryInput() + ['approvers' => [$this->replacement->id]])->assertSessionHasNoErrors();
-    $this->post(route('requests.approval-route.submit', $this->request), recoveryInput())->assertRedirect(route('requests.detail', $this->request));
+    $this->actingAs($this->admin)->put(route('requests.approval-route.save', $this->request), recoveryInput() + ['approvers' => [$this->replacement->id]])->assertForbidden();
+    $this->post(route('requests.approval-route.submit', $this->request), recoveryInput())->assertForbidden();
 });
 
 test('ordinary administrators cannot take over another administrative authors request', function (string $role) {
@@ -247,7 +248,7 @@ test('pause notification delivery retries failed pages without repeating deliver
         ->and(DB::table('request_effects')->where('id', $id)->value('completed_at'))->not->toBeNull();
 });
 
-test('financial pause notifies its manager and unavailable manager falls back to authorized administrators', function () {
+test('financial pause notifies its manager and deactivation cancels the request', function () {
     $initial = makeUserWithRole('requester');
     $this->owner->update(['role_id' => Role::where('name', 'supplier')->value('id')]);
     $this->request->update(['supply_applicant_id' => $initial->id]);
@@ -256,9 +257,10 @@ test('financial pause notifies its manager and unavailable manager falls back to
     app(RequestEffects::class)->deliver(DB::table('request_effects')->value('id'));
     expect($spy->messagesTo($this->owner->telegram_id))->toHaveCount(1)->and($spy->messagesTo($initial->telegram_id))->toBeEmpty();
     app(AccountActivation::class)->update($this->admin, $this->owner->id, false);
-    app(RequestEffects::class)->deliver(DB::table('request_effects')->where('event', 'route-owner-unavailable:'.$this->owner->id)->value('id'));
-    expect($spy->messagesTo($this->admin->telegram_id))->toHaveCount(1)
-        ->and($spy->messagesTo($this->admin->telegram_id)[0]['text'])->toContain('уполномоченному администратору');
+    app(RequestEffects::class)->deliver(DB::table('request_effects')->where('event', 'cancelled')->sole()->id);
+    expect($this->request->fresh()->status)->toBe('cancelled')
+        ->and($spy->messagesTo($initial->telegram_id))->toHaveCount(1)
+        ->and($spy->messagesTo($initial->telegram_id)[0]['text'])->toContain('Аккаунт автора деактивирован');
 });
 
 test('Telegram recovery saves and explicitly submits through the shared service and stale callbacks do nothing', function () {

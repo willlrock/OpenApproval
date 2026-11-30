@@ -1,4 +1,14 @@
 # Existing data volumes are external so Compose down cannot delete them.
+services:
+  app:
+    environment:
+      SESSION_SECURE_COOKIE: ${SESSION_SECURE_COOKIE:-true}
+    # Keep Docker service discovery and the host's upstream resolvers. TCP
+    # avoids the observed intermittent loss of small UDP DNS queries on the VPS.
+    dns_opt:
+      - use-vc
+      - timeout:2
+      - attempts:2
 volumes:
   app-private:
     external: true

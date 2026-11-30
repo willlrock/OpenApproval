@@ -89,7 +89,7 @@ trap on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 mkdir -p "$PREP_ROOT/scripts" "$PREP_ROOT/ops"
-for file in scripts/prepare-production.php scripts/operations-common.sh scripts/backup.sh scripts/online-backup.py; do
+for file in scripts/prepare-production.php scripts/operations-common.sh scripts/backup.sh scripts/online-backup.py scripts/backup-settings.py; do
     git show "$TARGET_SHA:$file" > "$PREP_ROOT/$file"
 done
 export OPS_CONFIG=${OPS_CONFIG:-/etc/teg-approval-backup.env} OPS_LOCK_INHERITED=1

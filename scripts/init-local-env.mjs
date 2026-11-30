@@ -7,8 +7,13 @@ const envPath = join(root, '.env');
 const sqlitePath = join(root, 'database', 'database.sqlite');
 
 if (existsSync(envPath)) {
-    console.error('.env already exists; keep it and configure it manually if needed.');
-    process.exit(1);
+    const existing = readFileSync(envPath, 'utf8');
+    if (!/^APP_ENV\s*=\s*(?:local|testing|"local"|"testing"|'local'|'testing')\s*$/m.test(existing)) {
+        console.error('composer setup is for local/testing environments only. Existing configuration preserved.');
+        process.exit(1);
+    }
+    console.log('Existing .env and database preserved.');
+    process.exit(0);
 }
 
 let contents = readFileSync(join(root, '.env.example'), 'utf8');

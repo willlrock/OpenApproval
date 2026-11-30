@@ -20,11 +20,12 @@ class CheckDeadlines extends Command
     public function handle(): int
     {
         $stage = $this->option('stage');
-        $sync  = (bool) $this->option('sync');
+        $sync = (bool) $this->option('sync');
 
         $jobs = $this->resolveJobs($stage);
         if (empty($jobs)) {
             $this->error("Unknown stage: {$stage}");
+
             return self::FAILURE;
         }
 
@@ -32,34 +33,36 @@ class CheckDeadlines extends Command
             $notifier = app(DeadlineNotifier::class);
             foreach ($jobs as $jobClass) {
                 $this->info("→ {$jobClass}");
-                (new $jobClass())->handle($notifier);
+                (new $jobClass)->handle($notifier);
             }
             $this->info('Done (sync).');
+
             return self::SUCCESS;
         }
 
         foreach ($jobs as $jobClass) {
             $this->info("→ dispatched {$jobClass}");
-            dispatch(new $jobClass());
+            dispatch(new $jobClass);
         }
-        $this->info('Done (queued). Run `php artisan queue:work --queue=' . config('deadlines.queue', 'deadlines') . '` to process.');
+        $this->info('Done (queued). Run `php artisan queue:work --queue='.config('deadlines.queue', 'deadlines').'` to process.');
+
         return self::SUCCESS;
     }
 
     private function resolveJobs(string $stage): array
     {
         return match ($stage) {
-            'all'     => [
+            'all' => [
                 NotifyStuckApprovalsJob::class,
                 NotifyPaymentDeadlinesJob::class,
                 NotifySupplyDeadlinesJob::class,
                 NotifyOverdueRequestsJob::class,
             ],
-            'stuck'   => [NotifyStuckApprovalsJob::class],
+            'stuck' => [NotifyStuckApprovalsJob::class],
             'payment' => [NotifyPaymentDeadlinesJob::class],
-            'supply'  => [NotifySupplyDeadlinesJob::class],
+            'supply' => [NotifySupplyDeadlinesJob::class],
             'overdue' => [NotifyOverdueRequestsJob::class],
-            default   => [],
+            default => [],
         };
     }
 }

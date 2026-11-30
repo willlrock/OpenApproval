@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Link, router } from '@inertiajs/vue3';
+import { Link, router, usePage } from '@inertiajs/vue3';
 import {
     Check,
     X,
@@ -9,8 +9,11 @@ import {
     Pin,
     User,
 } from 'lucide-vue-next';
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
+import LogsNavigation from '@/components/LogsNavigation.vue';
 import AppPage from '@/components/patterns/AppPage.vue';
+import ContentState from '@/components/patterns/ContentState.vue';
+import ListPagination from '@/components/patterns/ListPagination.vue';
 import PageHeader from '@/components/patterns/PageHeader.vue';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -23,10 +26,13 @@ import {
     SelectValue,
 } from '@/components/ui/select';
 import AppLayout from '@/layouts/AppLayout.vue';
-import type { BreadcrumbItem } from '@/types';
+import { logs as logsRoute } from '@/routes';
+import { detail as requestDetailRoute } from '@/routes/requests';
+import type { BreadcrumbItem, PaginatedData } from '@/types';
 
 interface LogEntry {
     id: number;
+    version: number;
     level: number;
     status: string;
     comment: string | null;
@@ -44,22 +50,15 @@ interface LogEntry {
     } | null;
 }
 
-interface PaginatedData<T> {
-    data: T[];
-    current_page: number;
-    last_page: number;
-    total: number;
-    links: { url: string | null; label: string; active: boolean }[];
-}
-
 const props = defineProps<{
     logs: PaginatedData<LogEntry>;
     filters: Record<string, string>;
 }>();
+const page = usePage();
+const validationErrors = computed(() => Object.values(page.props.errors ?? {}));
 
 const breadcrumbs: BreadcrumbItem[] = [
-    { title: 'Обзор', href: '/dashboard' },
-    { title: 'Логи', href: '/dashboard/logs' },
+    { title: 'Логи', href: logsRoute().url },
 ];
 
 const status = ref(props.filters.status ?? 'all');
@@ -71,7 +70,7 @@ function applyFilters() {
     if (status.value && status.value !== 'all') params.status = status.value;
     if (dateFrom.value) params.date_from = dateFrom.value;
     if (dateTo.value) params.date_to = dateTo.value;
-    router.get('/dashboard/logs', params, {
+    router.get(logsRoute().url, params, {
         preserveState: true,
         replace: true,
     });
@@ -83,7 +82,7 @@ function resetFilters() {
     status.value = 'all';
     dateFrom.value = '';
     dateTo.value = '';
-    router.get('/dashboard/logs', {}, { preserveState: true, replace: true });
+    router.get(logsRoute().url, {}, { preserveState: true, replace: true });
 }
 </script>
 
@@ -91,19 +90,19 @@ function resetFilters() {
     <AppLayout :breadcrumbs="breadcrumbs">
         <AppPage>
             <PageHeader title="Логи согласований" />
-            <nav aria-label="Журналы" class="flex gap-4 text-sm">
-                <Link
-                    href="/dashboard/logs"
-                    aria-current="page"
-                    class="font-semibold"
-                    >Согласования</Link
-                >
-                <Link
-                    href="/dashboard/system-logs"
-                    class="text-muted-foreground hover:underline"
-                    >Системные логи</Link
-                >
-            </nav>
+            <LogsNavigation />
+            <ContentState
+                v-if="validationErrors.length"
+                kind="error"
+                layout="notice"
+                message="Проверьте фильтры журнала."
+            >
+                <ul class="mt-2 list-inside list-disc">
+                    <li v-for="(error, index) in validationErrors" :key="index">
+                        {{ error }}
+                    </li>
+                </ul>
+            </ContentState>
             <!-- Filters -->
             <Card class="p-5">
                 <div class="grid grid-cols-1 gap-4 sm:grid-cols-4">
@@ -205,8 +204,8 @@ function resetFilters() {
                                         <span
                                             :class="
                                                 log.status === 'approved'
-                                                    ? 'text-emerald-600 dark:text-emerald-400'
-                                                    : 'text-red-600 dark:text-red-400'
+                                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                                    : 'text-red-700 dark:text-red-400'
                                             "
                                             >{{
                                                 log.status === 'approved'
@@ -219,12 +218,17 @@ function resetFilters() {
                                         </span>
                                         <Link
                                             v-if="log.request"
-                                            :href="`/dashboard/requests/${log.request.id}`"
+                                            :href="
+                                                requestDetailRoute(
+                                                    log.request.id,
+                                                ).url
+                                            "
                                             class="font-medium text-foreground hover:underline"
                                             >#{{ log.request.id }}</Link
                                         >
                                         <span class="text-muted-foreground">
-                                            (Уровень {{ log.level }})</span
+                                            (Уровень {{ log.level }}, версия
+                                            {{ log.version }})</span
                                         >
                                     </p>
                                     <span
@@ -276,36 +280,12 @@ function resetFilters() {
                     <p class="text-sm">Нет записей в логах</p>
                 </div>
 
-                <div
-                    v-if="logs.last_page > 1"
-                    class="flex items-center justify-between border-t border-border px-4 py-3"
-                >
-                    <p class="text-sm text-muted-foreground">
-                        Всего: {{ logs.total }} · Страница
-                        {{ logs.current_page }} из {{ logs.last_page }}
-                    </p>
-                    <div class="flex gap-1">
-                        <template v-for="link in logs.links" :key="link.label">
-                            <Link
-                                v-if="link.url"
-                                :href="link.url"
-                                :class="
-                                    link.active
-                                        ? 'bg-primary text-primary-foreground'
-                                        : 'text-muted-foreground hover:bg-accent'
-                                "
-                                class="rounded px-3 py-1.5 text-xs font-medium transition-colors"
-                                preserve-state
-                                ><span v-html="link.label"
-                            /></Link>
-                            <span
-                                v-else
-                                class="px-3 py-1.5 text-xs text-muted-foreground/50"
-                                v-html="link.label"
-                            />
-                        </template>
-                    </div>
-                </div>
+                <ListPagination
+                    :paginator="logs"
+                    label="Страницы журнала"
+                    preserve-state
+                    class="border-t border-border px-4 py-3"
+                />
             </Card>
         </AppPage>
     </AppLayout>

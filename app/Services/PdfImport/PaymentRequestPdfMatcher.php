@@ -10,7 +10,7 @@ class PaymentRequestPdfMatcher
     {
         foreach ($parsed->parties as $index => $party) {
             $match = $this->findProjectByParty($party, $projects);
-            if (!$match) {
+            if (! $match) {
                 continue;
             }
 
@@ -69,7 +69,7 @@ class PaymentRequestPdfMatcher
     private function findSupplierParty(array $parties, int $projectPartyIndex): ?array
     {
         foreach ($parties as $index => $party) {
-            if ($index !== $projectPartyIndex && (!empty($party['inn']) || !empty($party['name']))) {
+            if ($index !== $projectPartyIndex && (! empty($party['inn']) || ! empty($party['name']))) {
                 return $party;
             }
         }

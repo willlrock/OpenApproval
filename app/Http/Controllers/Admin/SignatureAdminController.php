@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Admin;
 use App\Http\Controllers\Controller;
 use App\Models\User;
 use App\Services\ApprovalRouteRecovery;
+use App\Services\UserAccessAuditTrail;
 use App\Services\UserAdministration;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -27,7 +28,18 @@ class SignatureAdminController extends Controller
     {
         $request->validate(['signature' => 'required|image|mimes:png,jpg,jpeg|max:2048']);
         app(UserAdministration::class)->transaction($request->user(), $id, function (User $user) use ($request) {
-            $path = $request->file('signature')->store('signatures', 'local');
+            $reason = $this->validateChangeReason($request, $user);
+            try {
+                $path = $request->file('signature')->store('signatures', 'local');
+                if (! $path || ! Storage::disk('local')->exists($path)) {
+                    throw \League\Flysystem\UnableToWriteFile::atLocation('signatures');
+                }
+            } catch (\League\Flysystem\FilesystemException) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'signature' => 'Не удалось сохранить подпись. Прежняя подпись сохранена. Повторите загрузку.',
+                ]);
+            }
+            \App\Support\TransactionalPrivateFile::deleteOnRollback($path);
             $oldPath = $user->signature_path;
             try {
                 $user->update(['signature_path' => $path]);
@@ -38,6 +50,7 @@ class SignatureAdminController extends Controller
             if ($oldPath) {
                 DB::afterCommit(fn () => Storage::disk('local')->delete($oldPath));
             }
+            app(UserAccessAuditTrail::class)->recordSignatureChange($request->user(), $user, $oldPath ? 'replaced' : 'uploaded', $reason);
         });
 
         return back()->with('success', 'Подпись загружена');
@@ -47,13 +60,25 @@ class SignatureAdminController extends Controller
     {
         app(UserAdministration::class)->transaction($request->user(), $id, function (User $user) use ($request) {
             $path = $user->signature_path;
+            $reason = $this->validateChangeReason($request, $user);
             $user->update(['signature_path' => null]);
             app(ApprovalRouteRecovery::class)->accessChanged($user->fresh(), $request->user());
             if ($path) {
+                app(UserAccessAuditTrail::class)->recordSignatureChange($request->user(), $user, 'removed', $reason);
                 DB::afterCommit(fn () => Storage::disk('local')->delete($path));
             }
         });
 
         return back()->with('success', 'Подпись удалена');
+    }
+
+    private function validateChangeReason(Request $request, User $target): ?string
+    {
+        $required = $target->signature_path && $request->user()->id !== $target->id;
+        $input = $request->validate(['signature_reason' => [$required ? 'required' : 'nullable', 'string', 'max:1000']], [
+            'signature_reason.required' => 'Укажите причину изменения подписи другого пользователя.',
+        ]);
+
+        return $input['signature_reason'] ?? null;
     }
 }

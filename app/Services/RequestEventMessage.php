@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\ApprovalRequest;
 use App\Models\User;
+use App\Support\RequestStatus;
 use Carbon\Carbon;
 
 class RequestEventMessage
@@ -18,7 +19,7 @@ class RequestEventMessage
             }
             if ($event !== 'route-resubmitted') {
                 $lines[] = $t('route_recovery_required');
-                if (! app(ApprovalRouteRecovery::class)->canRecover($request, $request->applicant)) {
+                if (! app(ApprovalRecoveryAccess::class)->canRecover($request, $request->applicant)) {
                     $lines[] = $t('route_owner_unavailable');
                 }
             }
@@ -30,21 +31,33 @@ class RequestEventMessage
         $isDecision = str_starts_with($event, 'approved:');
         $isAdded = str_starts_with($event, 'approver-added:');
         $status = $payload['status'] ?? $request->status;
-        $finished = in_array($status, ['approved', 'pending_supply'], true);
+        $finished = in_array($status, [RequestStatus::APPROVED, RequestStatus::PENDING_SUPPLY], true);
+        $isTranche = str_starts_with($event, 'tranche:');
+        $isPaymentRejected = str_starts_with($event, 'payment-rejected:')
+            || ($isTranche && ($payload['operation'] ?? null) === 'rejection');
+        $isPromise = $isTranche && ($payload['operation'] ?? null) === 'promise';
+        $authorAccessCause = $event === 'cancelled' ? ($payload['author_access_cause'] ?? null) : null;
         $label = match (true) {
             $isDecision => $finished ? 'approval_finished' : 'approval_step',
             $isAdded => 'approver_added',
             str_starts_with($event, 'payment-rejected:') => 'payment_rejected',
-            in_array($event, ['paid', 'rejected', 'cancelled', 'converted', 'revision_requested'], true) => $event,
+            $isPaymentRejected => 'tranche_rejected',
+            $isPromise => 'payment_promise_updated',
+            $authorAccessCause !== null => 'cancelled_author_access',
+            $event === 'quantity-reapproval' => 'quantity_reapproval',
+            in_array($event, ['paid', 'rejected', 'cancelled', 'converted', 'revision_requested', 'delivered'], true) => $event,
             default => 'payment_updated',
         };
         $lines = [$t($label).' #'.$request->id, '',
-            $field('request', $request->name), $field('project', $request->project?->name ?? '—')];
+            $field('request', $request->name), $field('project', $request->project->name ?? '—')];
         if ($request->currency) {
             $lines[] = $field('amount', $this->money($request->total_price).' '.$request->currency);
         }
         if ($event === 'converted' && $request->supplier_name) {
             $lines[] = $field('supplier', $request->supplier_name);
+        }
+        if ($event === 'delivered') {
+            $lines[] = $field('factual_delivery_date', Carbon::parse($payload['factual_delivery_date'])->format('d.m.Y'));
         }
         if ($isDecision) {
             $approval = $request->approvals->firstWhere('id', (int) substr($event, strlen('approved:')));
@@ -62,7 +75,7 @@ class RequestEventMessage
             }
             $lines[] = '';
             if ($finished) {
-                $lines[] = $t($status === 'pending_supply' ? 'supply_summary' : ($request->isManagementDocument() ? 'document_summary' : 'approved_summary'));
+                $lines[] = $t($status === RequestStatus::PENDING_SUPPLY ? 'supply_summary' : ($request->isManagementDocument() ? 'document_summary' : 'approved_summary'));
             } else {
                 $next = $request->approvals->firstWhere('level', (int) ($payload['level'] ?? 0));
                 $nextPerson = $payload['next_approver'] ?? ($next ? ['name' => $next->approver?->full_name, 'title' => $next->approver?->title, 'level' => $next->level] : null);
@@ -74,7 +87,7 @@ class RequestEventMessage
         }
         if ($isAdded) {
             $lines[] = '';
-            $lines[] = $field('added_by', User::find($payload['added_by_id'] ?? 0)?->full_name ?? '—');
+            $lines[] = $field('added_by', User::find($payload['added_by_id'] ?? 0)->full_name ?? '—');
             $lines[] = $t('added_summary', ['level' => $payload['level'] ?? '—']);
         }
         if (! empty($payload['tranche_id'])) {
@@ -88,18 +101,30 @@ class RequestEventMessage
             $lines[] = $field('tranche_status', $t('tranche_'.(in_array($trancheStatus, ['paid', 'pending', 'failed'], true) ? $trancheStatus : 'pending')));
             if (! empty($payload['promised_date'])) {
                 $lines[] = $field('promised_date', Carbon::parse($payload['promised_date'])->format('d.m.Y'));
+            } elseif ($isPromise) {
+                $lines[] = $t('promised_date_removed');
+            }
+            if ($trancheStatus === 'failed' && ! empty($payload['failure_reason']) && ! $isPaymentRejected) {
+                $lines[] = $field('failure_reason', $payload['failure_reason']);
             }
             if (! empty($payload['proof'])) {
                 $lines[] = $field('proof', route('requests.proof', [$request->id, $payload['tranche_id']]));
             }
         }
-        if (! empty($payload['reason'])) {
+        if ($authorAccessCause !== null) {
             $lines[] = '';
-            $lines[] = $field('reason', $payload['reason']);
+            $lines[] = $field('reason', $t('cancellation_author_'.$authorAccessCause));
+        } elseif (! empty($payload['reason'])) {
+            $lines[] = '';
+            $lines[] = $field($isPromise ? 'reschedule_reason' : ($isPaymentRejected ? 'failure_reason' : 'reason'), $payload['reason']);
         }
         if ($event === 'paid') {
             $lines[] = '';
             $lines[] = $t('paid_summary');
+        }
+        if ($isPaymentRejected) {
+            $lines[] = '';
+            $lines[] = $t('payment_rejected_summary');
         }
 
         return implode("\n", $lines);
@@ -107,11 +132,17 @@ class RequestEventMessage
 
     public function protocolCaption(ApprovalRequest $request, bool $paid, string $lang): string
     {
-        return __('notifications.protocol', ['id' => $request->id], $lang)."\n".__('notifications.'.($paid ? 'protocol_paid' : 'protocol_approved'), [], $lang);
+        $status = match (true) {
+            $paid => 'protocol_paid',
+            $request->isManagementDocument() => 'protocol_approved',
+            default => 'protocol_awaiting_payment',
+        };
+
+        return __('notifications.protocol', ['id' => $request->id], $lang)."\n".__('notifications.'.$status, [], $lang);
     }
 
     private function money($value): string
     {
-        return number_format((float) $value, 2, '.', ' ');
+        return \App\Support\TelegramFormat::amount($value);
     }
 }

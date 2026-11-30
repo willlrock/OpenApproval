@@ -10,7 +10,9 @@ use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
 use Illuminate\Support\Str;
 use Inertia\Inertia;
+use Laravel\Fortify\Contracts\TwoFactorAuthenticationProvider;
 use Laravel\Fortify\Fortify;
+use PragmaRX\Google2FA\Google2FA;
 
 class FortifyServiceProvider extends ServiceProvider
 {
@@ -19,7 +21,10 @@ class FortifyServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
-        //
+        $this->app->singleton(TwoFactorAuthenticationProvider::class, fn ($app) => new \App\Services\TwoFactorAuthenticationProvider(
+            $app->make(Google2FA::class),
+            $app->make('cache.store'),
+        ));
     }
 
     /**
@@ -92,7 +97,11 @@ class FortifyServiceProvider extends ServiceProvider
             $phone = \App\Support\PhoneNumber::canonical($phone) ?? $phone;
             $throttleKey = Str::transliterate(Str::lower($phone).'|'.$request->ip());
 
-            return Limit::perMinute(5)->by($throttleKey);
+            return [
+                Limit::perMinute(5)->by('phone-ip:'.$throttleKey),
+                Limit::perMinute(10)->by('phone:'.hash('sha256', $phone)),
+                Limit::perMinute(30)->by('ip:'.$request->ip()),
+            ];
         });
     }
 }

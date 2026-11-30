@@ -22,8 +22,7 @@ apt-get install -y curl git unzip rsync nginx supervisor ufw openssl ca-certific
     php8.3-zip php8.3-gd php8.3-intl php8.3-bcmath php8.3-opcache \
     postgresql postgresql-contrib certbot python3-certbot-nginx \
     libreoffice-writer poppler-utils fonts-dejavu-core fonts-liberation python3-opencv python3-numpy
-curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
-apt-get install -y nodejs
+bash "$SOURCE_DIR/scripts/install-node-repository.sh"
 installer=$(mktemp)
 curl -fsSL https://getcomposer.org/installer -o "$installer"
 expected=$(curl -fsSL https://composer.github.io/installer.sig)

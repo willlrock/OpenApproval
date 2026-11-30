@@ -5,10 +5,18 @@ import { ref, computed, nextTick } from 'vue';
 import ActionButton from '@/components/patterns/ActionButton.vue';
 import ContentState from '@/components/patterns/ContentState.vue';
 import FormActions from '@/components/patterns/FormActions.vue';
+import FormDialog from '@/components/patterns/FormDialog.vue';
+import FormField from '@/components/patterns/FormField.vue';
 import SupplierInfo from '@/components/patterns/SupplierInfo.vue';
 import PaymentScheduleFields from '@/components/PaymentScheduleFields.vue';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import {
+    Dialog,
+    DialogHeader,
+    DialogTitle,
+    DialogDescription,
+} from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
@@ -18,15 +26,24 @@ import {
     SelectTrigger,
     SelectValue,
 } from '@/components/ui/select';
+import { useRemoteOptions } from '@/composables/useRemoteOptions';
+import { useRequestApprovers } from '@/composables/useRequestApprovers';
+import type { AvailableApprover } from '@/composables/useRequestApprovers';
+import { lineTotalCents } from '@/lib/draftInputs';
+import { sendJson } from '@/lib/http';
+import { isFinancialRequestStatus } from '@/lib/requestLabels';
 import { formatMoney as formatNumber } from '@/lib/requestPresentation';
+import {
+    cancel as supplyCancelRoute,
+    convert as supplyConvertRoute,
+    delivery as supplyDeliveryRoute,
+} from '@/routes/supply/requests';
+import {
+    search as supplySupplierSearchRoute,
+    store as supplyStoreSupplierRoute,
+} from '@/routes/supply/suppliers';
 
 import type { RequestDetailData } from '@/types/request-detail';
-
-interface AvailableApprover {
-    id: number;
-    name: string;
-    title: string | null;
-}
 
 interface ConvertItem {
     id: number;
@@ -51,23 +68,48 @@ const fieldAttrs = (field: string) => ({
 });
 
 const isPendingSupply = computed(() => props.request.can_manage_supply);
+const deliveryDialog = ref(false);
+const deliveryForm = useForm({
+    revision: props.request.revision,
+    factual_delivery_date: '',
+});
+function openDelivery() {
+    deliveryForm.clearErrors();
+    deliveryForm.reset();
+    deliveryForm.revision = props.request.revision;
+    deliveryDialog.value = true;
+}
+function saveDelivery() {
+    if (deliveryForm.processing || !props.request.can_record_delivery) return;
+    deliveryForm.post(supplyDeliveryRoute(props.request.id).url, {
+        preserveScroll: true,
+        onSuccess: () => {
+            deliveryDialog.value = false;
+        },
+        onError: async () => {
+            await nextTick();
+            document
+                .getElementById(
+                    deliveryForm.errors.factual_delivery_date
+                        ? fieldId('delivered-date')
+                        : fieldId('delivery-errors'),
+                )
+                ?.focus();
+        },
+    });
+}
 
 // ── Convert form ──
 const showConvertForm = ref(false);
-const availableApprovers = ref<AvailableApprover[]>([]);
-const loadingApprovers = ref(false);
-const approversLoadError = ref(false);
+const {
+    approvers: availableApprovers,
+    loading: loadingApprovers,
+    error: approversLoadError,
+    load: loadApprovers,
+} = useRequestApprovers(() => props.request.id);
 
-const convertItems = ref<ConvertItem[]>(
-    props.request.items.map((item) => ({
-        id: item.id,
-        name: item.name,
-        description: item.description,
-        quantity: item.quantity,
-        price_per_unit: item.price_per_unit ?? 0,
-    })),
-);
-
+const convertItems = ref<ConvertItem[]>([]);
+const convertRequestId = ref<number | null>(null);
 const convertForm = useForm({
     revision: props.request.revision,
     deadline_date: props.request.deadline_date_iso ?? '',
@@ -81,14 +123,35 @@ const convertForm = useForm({
     approvers: [] as number[],
     items: [] as { id: number; quantity: number; price_per_unit: number }[],
 });
+const convertSnapshotChanged = computed(
+    () =>
+        convertRequestId.value !== props.request.id ||
+        convertForm.revision !== props.request.revision,
+);
 const unshownErrors = computed(() =>
     Object.entries(convertForm.errors).filter(
         ([field]) =>
             field !== 'supplier_name' &&
             field !== 'approvers' &&
+            field !== 'tranches' &&
+            !/^tranches\.\d+(?:\.(amount|due_date|comment))?$/.test(field) &&
             !/^items\.\d+\.(quantity|price_per_unit)$/.test(field),
     ),
 );
+
+function clearScheduleErrors(field: string) {
+    const row = field.split('.').slice(0, 2).join('.');
+    for (const key of Object.keys(convertForm.errors)) {
+        if (
+            key === 'tranches' ||
+            key === field ||
+            key === row ||
+            (field === 'tranches' && key.startsWith('tranches.'))
+        ) {
+            convertForm.clearErrors(key as keyof typeof convertForm.errors);
+        }
+    }
+}
 
 // ── Supplier search ──
 interface SupplierResult {
@@ -98,16 +161,24 @@ interface SupplierResult {
 }
 
 const supplierQuery = ref('');
-const supplierResults = ref<SupplierResult[]>([]);
+// Debounce, cancellation and stale-response handling: useRemoteOptions (as in the draft editor).
+const supplierSearch = useRemoteOptions<SupplierResult[]>([], (query) =>
+    supplySupplierSearchRoute.url({ query: { q: query } }),
+);
+const supplierResults = supplierSearch.options;
+const supplierSearchLoading = supplierSearch.loading;
+const supplierSearchError = computed(() => Boolean(supplierSearch.error.value));
 const showSupplierDropdown = ref(false);
-const supplierSearchLoading = ref(false);
-const supplierSearchError = ref(false);
 const showNewSupplierForm = ref(false);
 const newSupplierInn = ref('');
 const supplierCreateError = ref('');
 const supplierCreating = ref(false);
-let supplierSearchVersion = 0;
-let supplierSearchTimeout: ReturnType<typeof window.setTimeout> | null = null;
+
+function resetSupplierSearch() {
+    supplierSearch.cancel();
+    supplierSearch.error.value = '';
+    supplierResults.value = [];
+}
 
 function hideSupplierDropdown(event: FocusEvent) {
     if (
@@ -124,48 +195,19 @@ function onSupplierInput(e: Event) {
     supplierQuery.value = val;
     convertForm.supplier_name = val;
     convertForm.supplier_id = null;
-    supplierSearchError.value = false;
-    const searchVersion = ++supplierSearchVersion;
-    supplierResults.value = [];
-
-    if (supplierSearchTimeout) window.clearTimeout(supplierSearchTimeout);
+    resetSupplierSearch();
 
     if (val.length < 2) {
-        supplierResults.value = [];
-        supplierSearchLoading.value = false;
         showSupplierDropdown.value = false;
         return;
     }
 
-    supplierSearchLoading.value = true;
     showSupplierDropdown.value = true;
-    supplierSearchTimeout = window.setTimeout(async () => {
-        if (searchVersion !== supplierSearchVersion) return;
-        try {
-            const res = await fetch(
-                `/supply/suppliers/search?q=${encodeURIComponent(val)}`,
-            );
-            if (!res.ok) throw new Error('Supplier search failed');
-            const results = await res.json();
-            if (searchVersion !== supplierSearchVersion) return;
-            supplierResults.value = results;
-            showSupplierDropdown.value = true;
-        } catch (e) {
-            if (searchVersion !== supplierSearchVersion) return;
-            console.error('Supplier search failed', e);
-            supplierResults.value = [];
-            supplierSearchError.value = true;
-            showSupplierDropdown.value = true;
-        } finally {
-            if (searchVersion === supplierSearchVersion)
-                supplierSearchLoading.value = false;
-        }
-    }, 300);
+    supplierSearch.search(val);
 }
 
 function selectSupplier(supplier: SupplierResult) {
-    supplierSearchVersion++;
-    supplierSearchLoading.value = false;
+    supplierSearch.cancel();
     convertForm.supplier_name = supplier.name;
     convertForm.supplier_id = supplier.id;
     supplierQuery.value = supplier.name;
@@ -175,12 +217,10 @@ function selectSupplier(supplier: SupplierResult) {
     );
 }
 function changeSupplier() {
-    supplierSearchVersion++;
-    supplierSearchLoading.value = false;
+    resetSupplierSearch();
     convertForm.supplier_id = null;
     convertForm.supplier_name = '';
     supplierQuery.value = '';
-    supplierResults.value = [];
     showSupplierDropdown.value = false;
     void nextTick(() =>
         document.getElementById(fieldId('supplier_name'))?.focus(),
@@ -188,8 +228,7 @@ function changeSupplier() {
 }
 
 function openNewSupplierForm() {
-    supplierSearchVersion++;
-    supplierSearchLoading.value = false;
+    supplierSearch.cancel();
     showNewSupplierForm.value = true;
     showSupplierDropdown.value = false;
 }
@@ -199,20 +238,14 @@ async function createSupplier() {
     supplierCreateError.value = '';
     supplierCreating.value = true;
     try {
-        const res = await fetch('/supply/suppliers', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'X-XSRF-TOKEN': decodeURIComponent(
-                    document.cookie.match(/XSRF-TOKEN=([^;]+)/)?.[1] ?? '',
-                ),
-            },
-            body: JSON.stringify({
+        const { response: res, data: payload } = await sendJson(
+            supplyStoreSupplierRoute().url,
+            'POST',
+            {
                 name: supplierQuery.value.trim(),
                 inn: newSupplierInn.value || null,
-            }),
-        });
-        const payload = await res.json().catch(() => null);
+            },
+        );
         if (!res.ok || !payload)
             throw new Error(
                 payload?.message ??
@@ -233,33 +266,36 @@ async function createSupplier() {
     }
 }
 
-const grandTotal = computed(() =>
-    convertItems.value.reduce(
-        (sum: number, item: ConvertItem) =>
-            sum + item.price_per_unit * item.quantity,
-        0,
-    ),
+const grandTotal = computed(
+    () =>
+        convertItems.value.reduce(
+            (sum: number, item: ConvertItem) =>
+                sum + lineTotalCents(item.quantity, item.price_per_unit),
+            0,
+        ) / 100,
 );
 
-async function loadApprovers() {
-    if (availableApprovers.value.length) return;
-    loadingApprovers.value = true;
-    approversLoadError.value = false;
-    try {
-        const res = await fetch(
-            `/supply/approvers?request_id=${props.request.id}`,
-        );
-        if (!res.ok) throw new Error('Не удалось загрузить согласующих');
-        availableApprovers.value = await res.json();
-    } catch (e) {
-        console.error('Failed to load approvers', e);
-        approversLoadError.value = true;
-    } finally {
-        loadingApprovers.value = false;
-    }
-}
-
 function openConvertForm() {
+    if (convertSnapshotChanged.value) {
+        convertForm.reset();
+        convertForm.clearErrors();
+        convertRequestId.value = props.request.id;
+        convertForm.revision = props.request.revision;
+        convertForm.deadline_date = props.request.deadline_date_iso ?? '';
+        convertItems.value = props.request.items.map((item) => ({
+            id: item.id,
+            name: item.name,
+            description: item.description,
+            quantity: item.quantity,
+            price_per_unit: item.price_per_unit ?? 0,
+        }));
+        resetSupplierSearch();
+        supplierQuery.value = '';
+        showSupplierDropdown.value = false;
+        showNewSupplierForm.value = false;
+        newSupplierInn.value = '';
+        supplierCreateError.value = '';
+    }
     showConvertForm.value = true;
     loadApprovers();
 }
@@ -292,13 +328,13 @@ function getApproverName(id: number): string {
 }
 
 function submitConvert() {
+    if (convertForm.processing || convertSnapshotChanged.value) return;
     convertForm.items = convertItems.value.map((item: ConvertItem) => ({
         id: item.id,
         quantity: item.quantity,
         price_per_unit: item.price_per_unit,
     }));
-    convertForm.revision = props.request.revision;
-    convertForm.post(`/supply/requests/${props.request.id}/convert`, {
+    convertForm.post(supplyConvertRoute(props.request.id).url, {
         onError: (errors) => {
             void nextTick(() => {
                 const field = Object.keys(errors)[0];
@@ -321,7 +357,7 @@ const cancelForm = useForm({
 
 function submitCancel() {
     cancelForm.revision = props.request.revision;
-    cancelForm.post(`/supply/requests/${props.request.id}/cancel`, {
+    cancelForm.post(supplyCancelRoute(props.request.id).url, {
         onError: (errors) => {
             void nextTick(() =>
                 document
@@ -339,6 +375,49 @@ function submitCancel() {
 
 <template>
     <div class="space-y-6">
+        <Card
+            v-if="
+                request.supply_applicant &&
+                isFinancialRequestStatus(request.status)
+            "
+        >
+            <CardHeader
+                ><CardTitle class="text-sm"
+                    >Фактическая поставка</CardTitle
+                ></CardHeader
+            >
+            <CardContent class="space-y-3">
+                <p v-if="request.factual_delivery_date" role="status">
+                    Поставка зафиксирована:
+                    {{
+                        request.factual_delivery_date
+                            .split('-')
+                            .reverse()
+                            .join('.')
+                    }}.
+                </p>
+                <p
+                    v-if="request.delivery_recorded_at"
+                    class="text-sm text-muted-foreground"
+                >
+                    Зафиксировал:
+                    {{ request.delivery_recorded_by || 'Сотрудник' }} ·
+                    {{ request.delivery_recorded_at }}.
+                </p>
+                <template v-if="!request.factual_delivery_date">
+                    <p class="text-sm text-muted-foreground">
+                        Получение товаров ещё не зафиксировано. После поставки
+                        укажите фактическую дату, чтобы снять заявку с контроля
+                        срока поставщика.
+                    </p>
+                    <ActionButton
+                        v-if="request.can_record_delivery"
+                        @click="openDelivery"
+                        >Зафиксировать поставку</ActionButton
+                    >
+                </template>
+            </CardContent>
+        </Card>
         <div
             v-if="isPendingSupply && !showConvertForm && !showCancelForm"
             class="flex flex-wrap items-center justify-between gap-3"
@@ -370,7 +449,7 @@ function submitCancel() {
             </CardHeader>
             <CardContent>
                 <div class="overflow-x-auto">
-                    <table class="w-full text-sm">
+                    <table class="w-full text-sm" aria-label="Позиции заявки">
                         <thead>
                             <tr class="border-b border-border">
                                 <th
@@ -481,6 +560,13 @@ function submitCancel() {
             </CardHeader>
             <CardContent>
                 <form @submit.prevent="submitConvert" class="space-y-6">
+                    <ContentState
+                        v-if="convertSnapshotChanged"
+                        kind="error"
+                        layout="notice"
+                        :id="fieldId('revision-conflict')"
+                        message="Заявка изменилась. Проверьте свои правки перед закрытием формы. При повторном открытии будут загружены актуальные данные заявки."
+                    />
                     <!-- Edit items: quantity + price -->
                     <div>
                         <h3 class="mb-2 text-sm font-semibold">
@@ -522,7 +608,9 @@ function submitCancel() {
                                         :aria-label="`Количество: ${item.name}`"
                                         v-model.number="item.quantity"
                                         type="number"
-                                        min="1"
+                                        min="0.001"
+                                        max="100000000"
+                                        step="0.001"
                                         class="mt-1"
                                     />
                                     <p
@@ -561,6 +649,7 @@ function submitCancel() {
                                         v-model.number="item.price_per_unit"
                                         type="number"
                                         min="0.01"
+                                        max="1000000000"
                                         step="0.01"
                                         class="mt-1"
                                     />
@@ -779,7 +868,7 @@ function submitCancel() {
                             <p
                                 v-if="convertForm.errors.supplier_name"
                                 :id="`${fieldId('supplier_name')}-error`"
-                                class="mt-1 text-xs text-red-500"
+                                class="mt-1 text-xs text-red-700 dark:text-red-400"
                             >
                                 {{ convertForm.errors.supplier_name }}
                             </p>
@@ -837,13 +926,16 @@ function submitCancel() {
                         <PaymentScheduleFields
                             v-model="convertForm.tranches"
                             :currency="convertForm.currency"
+                            :id-prefix="fieldId('tranches')"
+                            :errors="convertForm.errors"
+                            @change="clearScheduleErrors"
                         />
                         <p
                             v-for="[key, error] in unshownErrors"
                             :key="key"
                             :id="`${fieldId(key)}-error`"
                             role="alert"
-                            class="text-sm text-red-600"
+                            class="text-sm text-red-700 dark:text-red-400"
                             tabindex="-1"
                         >
                             {{ error }}
@@ -950,7 +1042,7 @@ function submitCancel() {
                                             size="sm"
                                             @click="removeApprover(approverId)"
                                             :aria-label="`Убрать согласующего ${getApproverName(approverId)}`"
-                                            class="h-12 w-12 p-0 text-red-500 hover:text-red-700"
+                                            class="h-12 w-12 p-0 text-red-700 hover:text-red-700 dark:text-red-400"
                                         >
                                             <Trash2 class="h-3 w-3" />
                                         </Button>
@@ -985,7 +1077,7 @@ function submitCancel() {
                             <p
                                 v-if="convertForm.errors.approvers"
                                 :id="fieldId('approvers-error')"
-                                class="mt-1 text-xs text-red-500"
+                                class="mt-1 text-xs text-red-700 dark:text-red-400"
                             >
                                 {{ convertForm.errors.approvers }}
                             </p>
@@ -1009,13 +1101,16 @@ function submitCancel() {
                         <ActionButton
                             type="submit"
                             :aria-describedby="
-                                !convertForm.supplier_name ||
-                                !convertForm.approvers.length
-                                    ? fieldId('requirements')
-                                    : undefined
+                                convertSnapshotChanged
+                                    ? fieldId('revision-conflict')
+                                    : !convertForm.supplier_name ||
+                                        !convertForm.approvers.length
+                                      ? fieldId('requirements')
+                                      : undefined
                             "
                             :disabled="
                                 convertForm.processing ||
+                                convertSnapshotChanged ||
                                 !convertForm.approvers.length ||
                                 !convertForm.supplier_name
                             "
@@ -1091,7 +1186,7 @@ function submitCancel() {
                         <p
                             v-if="cancelForm.errors.reason"
                             :id="fieldId('cancel-reason-error')"
-                            class="mt-1 text-xs text-red-500"
+                            class="mt-1 text-xs text-red-700 dark:text-red-400"
                         >
                             {{ cancelForm.errors.reason }}
                         </p>
@@ -1123,4 +1218,56 @@ function submitCancel() {
             </CardContent>
         </Card>
     </div>
+    <Dialog
+        :open="deliveryDialog"
+        @update:open="!deliveryForm.processing && (deliveryDialog = $event)"
+    >
+        <FormDialog
+            :errors="deliveryForm.errors"
+            :summary-id="fieldId('delivery-errors')"
+        >
+            <template #header
+                ><DialogHeader>
+                    <DialogTitle>Зафиксировать поставку</DialogTitle>
+                    <DialogDescription
+                        >Заявка #{{ request.id }}. Подтвердите дату фактического
+                        получения товаров.</DialogDescription
+                    >
+                </DialogHeader></template
+            >
+            <form :id="fieldId('delivery-form')" @submit.prevent="saveDelivery">
+                <fieldset :disabled="deliveryForm.processing">
+                    <FormField
+                        :id="fieldId('delivered-date')"
+                        label="Фактическая дата поставки"
+                        :error="deliveryForm.errors.factual_delivery_date"
+                        help="После сохранения заявка будет снята с контроля срока поставщика. Дата фиксируется в истории событий."
+                        v-slot="{ attrs }"
+                    >
+                        <Input
+                            v-model="deliveryForm.factual_delivery_date"
+                            v-bind="attrs"
+                            type="date"
+                            required
+                        />
+                    </FormField>
+                </fieldset>
+            </form>
+            <template #actions>
+                <Button
+                    variant="outline"
+                    :disabled="deliveryForm.processing"
+                    @click="deliveryDialog = false"
+                    >Отмена</Button
+                >
+                <ActionButton
+                    type="submit"
+                    :form="fieldId('delivery-form')"
+                    :busy="deliveryForm.processing"
+                    busy-label="Сохраняем…"
+                    >Зафиксировать поставку</ActionButton
+                >
+            </template>
+        </FormDialog>
+    </Dialog>
 </template>

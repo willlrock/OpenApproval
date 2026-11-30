@@ -18,6 +18,9 @@ class AppServiceProvider extends ServiceProvider
     public function register(): void
     {
         $this->app->singleton(LoginResponseContract::class, LoginResponse::class);
+        $this->app->singleton(\App\Services\RuntimeLoggingSettings::class);
+        $this->app->scoped(\App\Services\TelegramReplies::class);
+        $this->app->scoped(\App\Services\SupplierDirectory::class);
     }
 
     /**
@@ -30,6 +33,17 @@ class AppServiceProvider extends ServiceProvider
             umask(0007);
         }
         $this->configureDefaults();
+        // Apply at execution time, so config:cache never embeds secrets from the web store.
+        \Illuminate\Support\Facades\Event::listen(\Illuminate\Console\Events\CommandStarting::class, function ($event) {
+            if (! in_array($event->command, ['config:cache', 'config:clear', 'optimize', 'optimize:clear', 'package:discover'], true)) {
+                app(\App\Services\RuntimeLoggingSettings::class)->apply();
+            }
+        });
+        \Illuminate\Support\Facades\Queue::looping(fn () => app(\App\Services\RuntimeLoggingSettings::class)->apply());
+        $flush = fn () => app(\Sentry\State\HubInterface::class)->getClient()?->flush();
+        \Illuminate\Support\Facades\Queue::after($flush);
+        \Illuminate\Support\Facades\Queue::exceptionOccurred($flush);
+        $this->app->terminating($flush);
     }
 
     /**

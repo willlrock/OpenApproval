@@ -28,6 +28,7 @@ class BotRegistrationDoctor extends Command
     {
         if ($this->option('reopen') && $this->option('purge')) {
             $this->error('--reopen and --purge are mutually exclusive.');
+
             return self::FAILURE;
         }
 
@@ -39,6 +40,7 @@ class BotRegistrationDoctor extends Command
 
         if ($users->isEmpty()) {
             $this->info('Nothing found.');
+
             return self::SUCCESS;
         }
 
@@ -55,13 +57,20 @@ class BotRegistrationDoctor extends Command
             ])->all()
         );
 
-        if (!$this->option('reset') && !$this->option('reopen') && !$this->option('purge')) {
+        if (! $this->option('reset') && ! $this->option('reopen') && ! $this->option('purge')) {
             $this->line('Add --reset to clear the stuck conversation, --reopen to unblock a rejected account, --purge to delete the row.');
+
             return self::SUCCESS;
         }
 
+        if ($identifier && $users->count() !== 1) {
+            $this->error('Identifier matches multiple users. Use an exact @username or Telegram ID before changing an account.');
+
+            return self::FAILURE;
+        }
+
         foreach ($users as $user) {
-            if (!$user->telegram_id) {
+            if (! $user->telegram_id) {
                 $this->warn("User {$user->id} has no telegram_id — skipping conversation reset.");
             } elseif ($this->option('reset') || $this->option('reopen')) {
                 // Private chat: chat_id equals user_id.
@@ -81,6 +90,7 @@ class BotRegistrationDoctor extends Command
             if ($this->option('purge')) {
                 if ($user->account_status !== 'new') {
                     $this->warn("User {$user->id} is '{$user->account_status}', not 'new' — refusing to delete.");
+
                     continue;
                 }
                 $user->delete();
@@ -93,16 +103,27 @@ class BotRegistrationDoctor extends Command
 
     protected function findByIdentifier(string $identifier)
     {
-        $digits = preg_replace('/\D/', '', $identifier);
+        $identifier = trim($identifier);
+        if (str_starts_with($identifier, '@')) {
+            return User::where('username', substr($identifier, 1))->get();
+        }
+        // Digits inside a username are not a Telegram ID or phone selector.
+        if (! preg_match('/^\+?[0-9\s().-]+$/D', $identifier)) {
+            return User::where('username', $identifier)
+                ->orWhere('full_name', 'like', "%{$identifier}%")->get();
+        }
 
-        return User::query()
-            ->when($digits !== '', fn ($q) => $q
-                ->where('telegram_id', $digits)
-                ->orWhere('phone', 'like', "%{$digits}%"))
-            ->when($digits === '', fn ($q) => $q
-                ->where('username', ltrim($identifier, '@'))
-                ->orWhere('full_name', 'like', "%{$identifier}%"))
-            ->get();
+        if (ctype_digit($identifier)) {
+            $telegramId = ltrim($identifier, '0') ?: '0';
+            if (strlen($telegramId) < 19 || (strlen($telegramId) === 19 && strcmp($telegramId, '9223372036854775807') <= 0)) {
+                $telegramUsers = User::where('telegram_id', $telegramId)->get();
+                if ($telegramUsers->isNotEmpty()) {
+                    return $telegramUsers;
+                }
+            }
+        }
+
+        return app(\App\Services\PhoneIdentity::class)->matches($identifier);
     }
 
     protected function findStuck(int $staleHours)

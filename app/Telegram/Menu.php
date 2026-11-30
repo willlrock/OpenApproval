@@ -14,8 +14,8 @@ class Menu
      */
     public static function main(User $user): ReplyKeyboardMarkup
     {
-        $lang    = $user->lang ?? 'ru';
-        $isAdmin = in_array($user->role, ['admin', 'superadmin']);
+        $lang = $user->lang ?? 'ru';
+        $isAdmin = $user->isAdmin();
 
         $keyboard = ReplyKeyboardMarkup::make(resize_keyboard: true);
 
@@ -34,9 +34,7 @@ class Menu
             KeyboardButton::make(__('bot.menu_management_document', [], $lang))
         );
 
-        // Approvers (including admin/superadmin who can also be approvers)
-        $isApprover = in_array($user->role, ['approver', 'admin', 'superadmin']);
-        if ($isApprover) {
+        if ($user->hasRole(['approver', 'admin', 'superadmin', 'treasurer'])) {
             $keyboard->addRow(
                 KeyboardButton::make(__('bot.menu_my_approvals', [], $lang))
             );

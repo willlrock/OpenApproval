@@ -3,14 +3,21 @@ import AppLogoIcon from '@/components/AppLogoIcon.vue';
 </script>
 
 <template>
-    <div
-        class="flex aspect-square size-8 items-center justify-center rounded-md bg-sidebar-primary text-sidebar-primary-foreground"
+    <!-- Expanded sidebar (and the phone drawer): the wordmark at a readable
+         size next to the product name. -->
+    <span
+        class="flex min-w-0 items-center gap-2.5 group-data-[collapsible=icon]:hidden"
     >
-        <AppLogoIcon class="size-5 fill-current text-white dark:text-black" />
-    </div>
-    <div class="ml-1 grid flex-1 text-left text-sm">
-        <span class="mb-0.5 truncate leading-tight font-semibold"
-            >TEG Group</span
+        <AppLogoIcon class="size-6 shrink-0 text-sidebar-foreground" />
+        <span
+            class="truncate text-sm leading-tight font-semibold text-sidebar-foreground"
+            >OpenApproval</span
         >
-    </div>
+    </span>
+    <!-- Collapsed sidebar shows only a 32px square: the foreground color follows the sidebar theme. -->
+    <span
+        class="hidden aspect-square size-8 shrink-0 items-center justify-center rounded-md p-1.5 text-sidebar-foreground ring-1 ring-sidebar-border group-data-[collapsible=icon]:flex"
+    >
+        <AppLogoIcon class="h-auto w-full" />
+    </span>
 </template>

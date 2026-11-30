@@ -322,8 +322,12 @@
             <td style="text-align:center">
                 @if($tranche->status === 'paid')
                     <span style="color:#16a34a;font-weight:bold">Оплачен</span>
-                @else
+                @elseif($tranche->status === 'failed')
+                    <span style="color:#dc2626;font-weight:bold">Отклонён</span>
+                @elseif($tranche->status === 'pending')
                     <span style="color:#d97706">Ожидает</span>
+                @else
+                    <span style="color:#6b7280">Неизвестно</span>
                 @endif
             </td>
         </tr>

@@ -5,6 +5,7 @@ use App\Models\Project;
 use App\Models\User;
 use Database\Seeders\DatabaseSeeder;
 use SergiX44\Nutgram\Nutgram;
+use SergiX44\Nutgram\Telegram\Types\Message\Message;
 
 test('fresh installation seeds neutral reference data without accounts and can be repeated', function () {
     $this->seed(DatabaseSeeder::class);
@@ -22,13 +23,15 @@ test('registration approval notifies with an optional channel invitation', funct
     $this->withoutVite();
     config(['telegram.channel_invite_url' => $invite]);
     $admin = makeUserWithRole('superadmin');
-    $user = makeUserWithRole('requester', ['account_status' => 'new']);
+    $user = makeUserWithRole('requester', ['account_status' => 'pending']);
     $project = makeProject();
     $department = Department::create(['name' => 'Demo department', 'project_id' => $project->id]);
     $messages = [];
     $bot = Mockery::mock(Nutgram::class);
     $bot->shouldReceive('sendMessage')->once()->andReturnUsing(function (...$args) use (&$messages) {
         $messages[] = $args;
+
+        return new Message;
     });
     app()->instance(Nutgram::class, $bot);
 

@@ -37,6 +37,9 @@ $check = function (bool $condition, string $message) use (&$checks) {
     $checks++;
 };
 try {
+    $overrides = Symfony\Component\Yaml\Yaml::parseFile($repo.'/docker-compose.production.yml');
+    $check($overrides['services']['app']['environment']['SESSION_SECURE_COOKIE'] === '${SESSION_SECURE_COOKIE:-true}',
+        'Production Docker must default to secure session cookies.');
     [$code, $output] = $run();
     $check($code === 0 && $output === '1', 'Initial configuration failed or printed unintended data.');
     $env = Dotenv\Dotenv::parse(file_get_contents($root.'/.env'));

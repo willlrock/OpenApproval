@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="{{ str_replace('_', '-', app()->getLocale()) }}"  @class(['dark' => ($appearance ?? 'system') == 'dark'])>
+<html lang="{{ request()->is('tracker', 'tracker/*') ? str_replace('_', '-', app()->getLocale()) : 'ru' }}"  @class(['dark' => ($appearance ?? 'system') == 'dark'])>
     <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -35,10 +35,10 @@
             }
         </style>
 
-        <title inertia>{{ config('app.name') && config('app.name') !== 'Laravel' ? config('app.name') : 'TEG Approval Bot' }}</title>
+        <title inertia>{{ config('app.name') && config('app.name') !== 'Laravel' ? config('app.name') : 'OpenApproval' }}</title>
 
-        <link rel="icon" href="/favicon.ico" sizes="any">
-        <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+        <link rel="icon" href="/favicon.ico?v=3" sizes="any">
+        <link rel="icon" href="/favicon.svg?v=3" type="image/svg+xml">
         <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 
         <link rel="preconnect" href="https://fonts.bunny.net">

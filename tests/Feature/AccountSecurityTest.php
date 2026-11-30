@@ -106,6 +106,63 @@ test('an ordinary admin cannot demote deactivate or replace a superadmin signatu
     expect($super->fresh()->role)->toBe('superadmin')->and(Storage::disk('local')->get($super->signature_path))->toBe('original');
 });
 
+test('replacing another users signature requires and records a reason', function () {
+    $admin = makeUserWithRole('superadmin');
+    $target = makeUserWithRole('approver', ['signature_path' => 'signatures/previous.png']);
+    Storage::disk('local')->put($target->signature_path, 'previous');
+    $url = route('users.signature.upload', $target->id);
+    $this->actingAs($admin)->post($url, ['signature' => UploadedFile::fake()->image('new.png')])
+        ->assertSessionHasErrors('signature_reason');
+    expect($target->fresh()->signature_path)->toBe('signatures/previous.png');
+
+    $this->post($url, ['signature' => UploadedFile::fake()->image('new.png'), 'signature_reason' => 'Updated specimen'])
+        ->assertSessionHasNoErrors();
+    $audit = DB::table('access_audit_events')->where('user_id', $target->id)->sole();
+    $changes = json_decode($audit->current_access, true);
+    expect($audit->actor_id)->toBe($admin->id)
+        ->and($changes['signature_action'])->toBe('replaced')
+        ->and($changes['reason'])->toBe('Updated specimen');
+});
+
+test('an outer rollback preserves the previous administrative signature and removes the replacement', function () {
+    $admin = makeUserWithRole('superadmin');
+    $target = makeUserWithRole('approver', ['signature_path' => 'signatures/previous.png']);
+    $disk = Storage::disk('local');
+    $disk->put($target->signature_path, 'previous');
+    $this->actingAs($admin);
+
+    expect(fn () => DB::transaction(function () use ($target, $disk) {
+        $this->post(route('users.signature.upload', $target->id), ['signature' => UploadedFile::fake()->image('new.png'), 'signature_reason' => 'Replace old signature'])
+            ->assertRedirect()->assertSessionHasNoErrors();
+        expect($disk->files('signatures'))->toHaveCount(2);
+        throw new RuntimeException('Rollback signature change');
+    }))->toThrow(RuntimeException::class, 'Rollback signature change');
+
+    expect($target->fresh()->signature_path)->toBe('signatures/previous.png');
+    expect($disk->files('signatures'))->toBe(['signatures/previous.png']);
+});
+
+test('administrative access history records grants, revocations and deactivation without profile fields', function () {
+    $administrator = makeUserWithRole('superadmin');
+    $target = makeUserWithRole('requester');
+    $project = makeProject('Audit project');
+    $administration = app(UserAdministration::class);
+    $administration->toggleProject($administrator, $target->id, $project->id, true);
+    $administration->toggleProject($administrator, $target->id, $project->id, true);
+    $administration->toggleProject($administrator, $target->id, $project->id, false);
+    app(\App\Services\AccountActivation::class)->update($administrator, $target->id, false);
+
+    $events = DB::table('access_audit_events')->where('user_id', $target->id)->orderBy('id')->get();
+    expect($events)->toHaveCount(3)
+        ->and($events->pluck('actor_id')->unique()->all())->toBe([$administrator->id])
+        ->and(json_decode($events[0]->current_access, true)['project_ids'])->toBe([$project->id])
+        ->and(json_decode($events[1]->current_access, true)['project_ids'])->toBe([])
+        ->and(json_decode($events[2]->current_access, true))->toBe([
+            'role_id' => $target->role_id, 'account_status' => 'approved', 'is_active' => false,
+            'project_ids' => [], 'department_ids' => [],
+        ]);
+});
+
 test('the last approved superadmin cannot be demoted rejected or deactivated', function () {
     $super = makeUserWithRole('superadmin');
     $this->actingAs($super)->put(route('users.update', $super->id), ['role' => 'requester'])->assertSessionHasErrors('role');
@@ -125,7 +182,7 @@ test('current signatures have private authenticated URLs and migration removes p
     $this->get(route('users.signature.show', $user->id))->assertRedirect(route('login'));
     $this->actingAs($user)->get(route('users.signature.show', $user->id))->assertForbidden();
     $this->actingAs($admin)->get(route('users.signature.show', $user->id))->assertOk()->assertHeader('Cache-Control', 'no-store, private');
-    $this->post(route('users.signature.upload', $user->id), ['signature' => UploadedFile::fake()->image('new.png')])->assertSessionHasNoErrors();
+    $this->post(route('users.signature.upload', $user->id), ['signature' => UploadedFile::fake()->image('new.png'), 'signature_reason' => 'Replace old signature'])->assertSessionHasNoErrors();
     Storage::disk('local')->assertExists($user->fresh()->signature_path);
     Storage::disk('public')->assertMissing($user->fresh()->signature_path);
 });

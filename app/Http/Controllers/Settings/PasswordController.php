@@ -25,17 +25,16 @@ class PasswordController extends Controller
      */
     public function update(PasswordUpdateRequest $request): RedirectResponse
     {
-        $request->user()->forceFill([
-            'password' => $request->password,
-            'password_change_required' => false,
-            'password_change_due_at' => null,
-            'telegram_link_token_hash' => null,
-            'telegram_link_expires_at' => null,
-        ])->save();
-        $request->user()->setRememberToken(\Illuminate\Support\Str::random(60));
-        $request->user()->save();
-        \Illuminate\Support\Facades\DB::table('sessions')->where('user_id', $request->user()->id)
-            ->where('id', '!=', $request->session()->getId())->delete();
+        \Illuminate\Support\Facades\DB::transaction(function () use ($request) {
+            $user = \App\Models\User::whereKey($request->user()->id)->lockForUpdate()->firstOrFail();
+            abort_unless($user->isApproved(), 403);
+            if (! \Illuminate\Support\Facades\Hash::check($request->input('current_password'), $user->password)) {
+                throw \Illuminate\Validation\ValidationException::withMessages(['current_password' => 'Текущий пароль изменился. Введите действующий пароль.']);
+            }
+            // The current session stays signed in; every other one is revoked.
+            app(\App\Services\PasswordChangeService::class)->replace($user, $request->password, keepSessionId: $request->session()->getId());
+            auth()->setUser($user);
+        });
 
         return back();
     }

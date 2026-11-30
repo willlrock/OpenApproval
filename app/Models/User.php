@@ -4,7 +4,6 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
-use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Foundation\Auth\User as Authenticatable;
 use Illuminate\Notifications\Notifiable;
 use Laravel\Fortify\TwoFactorAuthenticatable;
@@ -15,6 +14,55 @@ class User extends Authenticatable
     use HasFactory, Notifiable, TwoFactorAuthenticatable;
 
     protected $attributes = ['is_active' => true];
+
+    /** Fortify validates a cached user before calling this method. Recheck under the row lock. */
+    public function replaceRecoveryCode($code)
+    {
+        $this->getConnection()->transaction(function () use ($code) {
+            $user = $this->newQuery()->lockForUpdate()->find($this->getKey());
+            if (! $user || ! $user->isApproved() || ! $user->hasEnabledTwoFactorAuthentication()
+                || $user->two_factor_secret !== $this->two_factor_secret || $user->password !== $this->password
+                || ! $user->two_factor_recovery_codes) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'recovery_code' => __('The provided two factor recovery code was invalid.'),
+                ]);
+            }
+            $codes = $user->recoveryCodes();
+            $index = array_search($code, $codes, true);
+            if ($index === false) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'recovery_code' => __('The provided two factor recovery code was invalid.'),
+                ]);
+            }
+            $codes[$index] = \Laravel\Fortify\RecoveryCode::generate();
+            $user->forceFill(['two_factor_recovery_codes' => \Laravel\Fortify\Fortify::currentEncrypter()
+                ->encrypt(json_encode($codes, JSON_THROW_ON_ERROR))])->save();
+            $this->setAttribute('two_factor_recovery_codes', $user->two_factor_recovery_codes);
+            \Laravel\Fortify\Events\RecoveryCodeReplaced::dispatch($user, $code);
+        });
+    }
+
+    public function scopeSearch(\Illuminate\Database\Eloquent\Builder $query, string $term, bool $includePhone = false): void
+    {
+        $lower = 'LOWER';
+        $connection = $this->getConnection();
+        if ($connection->getDriverName() === 'sqlite') {
+            $connection->getPdo()->sqliteCreateFunction('teg_user_lower', fn ($value) => mb_strtolower($value ?? ''), 1);
+            $lower = 'teg_user_lower';
+        }
+        $pattern = '%'.str_replace(['!', '%', '_'], ['!!', '!%', '!_'], mb_strtolower($term)).'%';
+        $query->where(function ($query) use ($lower, $pattern, $term, $includePhone) {
+            $query->whereRaw($lower."(full_name) LIKE ? ESCAPE '!'", [$pattern])
+                ->orWhereRaw($lower."(username) LIKE ? ESCAPE '!'", [$pattern]);
+            if ($includePhone && preg_match('/^[+\d\s().-]+$/u', trim($term))) {
+                $digits = preg_replace('/\D/', '', $term);
+                if ($digits !== '') {
+                    $query->orWhere('phone_normalized', 'like', '%'.$digits.'%')
+                        ->orWhereRaw("REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(phone, '+', ''), ' ', ''), '-', ''), '(', ''), ')', ''), '.', '') LIKE ?", ['%'.$digits.'%']);
+                }
+            }
+        });
+    }
 
     public function setPhoneAttribute(?string $value): void
     {
@@ -67,13 +115,12 @@ class User extends Authenticatable
         'remember_token',
         'telegram_link_token_hash',
         'phone_normalized',
+        'registration_token',
+        'registration_rejection_reason',
+        'telegram_bot_blocked_at',
     ];
 
-    /**
-     * Get the attributes that should be cast.
-     *
-     * @return array<string, string>
-     */
+    /** @return array{password: 'hashed', is_active: 'boolean', role_id: 'integer', two_factor_confirmed_at: 'datetime', password_change_required: 'boolean', password_change_due_at: 'immutable_datetime', telegram_link_expires_at: 'immutable_datetime', telegram_bot_blocked_at: 'immutable_datetime'} */
     protected function casts(): array
     {
         return [
@@ -84,6 +131,7 @@ class User extends Authenticatable
             'password_change_required' => 'boolean',
             'password_change_due_at' => 'immutable_datetime',
             'telegram_link_expires_at' => 'immutable_datetime',
+            'telegram_bot_blocked_at' => 'immutable_datetime',
         ];
     }
 
@@ -92,6 +140,17 @@ class User extends Authenticatable
     public function isApproved(): bool
     {
         return $this->is_active && $this->account_status === 'approved';
+    }
+
+    public function hasBlockedTelegramBot(): bool
+    {
+        return $this->isApproved() && $this->telegram_id && $this->telegram_bot_blocked_at !== null;
+    }
+
+    public function scopeWithBlockedTelegramBot(\Illuminate\Database\Eloquent\Builder $query): void
+    {
+        $query->where('users.is_active', true)->where('users.account_status', 'approved')
+            ->whereNotNull('users.telegram_id')->whereNotNull('users.telegram_bot_blocked_at');
     }
 
     public function isPending(): bool
@@ -113,7 +172,13 @@ class User extends Authenticatable
 
     public function isFinanceDirector(): bool
     {
-        return in_array($this->role, ['superadmin', 'admin']);
+        return $this->isAdmin();
+    }
+
+    // Role membership only; account activation is checked separately.
+    public function isAdmin(): bool
+    {
+        return Role::isAdministrative($this->role);
     }
 
     public function isSupplyDirector(): bool
@@ -135,7 +200,7 @@ class User extends Authenticatable
     {
         $roles = (array) $roles;
 
-        return in_array($this->role, $roles);
+        return in_array($this->role, $roles, true);
     }
 
     /**
@@ -157,32 +222,37 @@ class User extends Authenticatable
      */
     public function getRoleAttribute(): string
     {
-        return $this->roleRelation?->name ?? 'requester';
+        return $this->roleRelation->name ?? 'requester';
     }
 
     // ── СВЯЗИ ──────────────────────────────────────────────────────────────
 
-    public function roleRelation()
+    /** @return \Illuminate\Database\Eloquent\Relations\BelongsTo<Role, $this> */
+    public function roleRelation(): \Illuminate\Database\Eloquent\Relations\BelongsTo
     {
         return $this->belongsTo(Role::class, 'role_id');
     }
 
-    public function projects(): BelongsToMany
+    /** @return \Illuminate\Database\Eloquent\Relations\BelongsToMany<Project, $this> */
+    public function projects(): \Illuminate\Database\Eloquent\Relations\BelongsToMany
     {
         return $this->belongsToMany(Project::class);
     }
 
-    public function departments(): BelongsToMany
+    /** @return \Illuminate\Database\Eloquent\Relations\BelongsToMany<Department, $this> */
+    public function departments(): \Illuminate\Database\Eloquent\Relations\BelongsToMany
     {
         return $this->belongsToMany(Department::class);
     }
 
-    public function approvalRequests(): HasMany
+    /** @return \Illuminate\Database\Eloquent\Relations\HasMany<ApprovalRequest, $this> */
+    public function approvalRequests(): \Illuminate\Database\Eloquent\Relations\HasMany
     {
         return $this->hasMany(ApprovalRequest::class, 'applicant_id');
     }
 
-    public function requestApprovals(): HasMany
+    /** @return \Illuminate\Database\Eloquent\Relations\HasMany<RequestApproval, $this> */
+    public function requestApprovals(): \Illuminate\Database\Eloquent\Relations\HasMany
     {
         return $this->hasMany(RequestApproval::class, 'approver_id');
     }

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { Head } from '@inertiajs/vue3';
 import type { HTMLAttributes } from 'vue';
 import { cn } from '@/lib/utils';
 defineProps<{
@@ -16,6 +17,8 @@ defineProps<{
             )
         "
     >
+        <!-- The page heading is also the browser tab title. -->
+        <Head :title="title" />
         <div class="min-w-0 flex-1">
             <h1
                 class="text-2xl font-semibold tracking-tight break-words text-foreground"
@@ -30,18 +33,19 @@ defineProps<{
                     ><p>{{ description }}</p></slot
                 >
             </div>
+            <!-- The result count belongs to the title, not to the actions. -->
+            <div
+                v-if="$slots.meta"
+                class="mt-1 min-h-5 text-sm text-muted-foreground"
+            >
+                <slot name="meta" />
+            </div>
         </div>
         <div
             v-if="$slots.actions"
             class="flex max-w-full flex-wrap items-center gap-2"
         >
             <slot name="actions" />
-        </div>
-        <div
-            v-if="$slots.meta"
-            class="min-h-5 w-full text-sm text-muted-foreground sm:w-auto"
-        >
-            <slot name="meta" />
         </div>
     </header>
 </template>

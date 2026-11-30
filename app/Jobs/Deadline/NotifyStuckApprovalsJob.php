@@ -3,7 +3,10 @@
 namespace App\Jobs\Deadline;
 
 use App\Models\RequestApproval;
+use App\Models\User;
+use App\Services\ApprovalParticipantPolicy;
 use App\Services\DeadlineNotifier;
+use App\Support\RequestStatus;
 use Carbon\Carbon;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -14,8 +17,7 @@ use Illuminate\Support\Facades\Log;
 
 /**
  * Этап 1: «Согласование зависло».
- * Пингует approver-а, если запись pending дольше stuck_after_hours.
- * Эскалирует админам (фин.директора), если дольше escalate_after_hours.
+ * Напоминает текущему согласующему, если этап длится дольше stuck_after_hours.
  */
 class NotifyStuckApprovalsJob implements ShouldQueue
 {
@@ -28,10 +30,9 @@ class NotifyStuckApprovalsJob implements ShouldQueue
 
     public function handle(DeadlineNotifier $notifier): void
     {
-        $escalateHours = (int) config('deadlines.escalate_after_hours', 48);
+        $policy = app(ApprovalParticipantPolicy::class);
         $cooldownHours = (int) config('deadlines.cooldown_hours', 12);
 
-        $escalateThreshold = Carbon::now()->subHours($escalateHours);
         $cooldownThreshold = Carbon::now()->subHours($cooldownHours);
 
         $approvals = RequestApproval::query()
@@ -46,46 +47,43 @@ class NotifyStuckApprovalsJob implements ShouldQueue
             ->get();
 
         $remindCount = 0;
-        $escalateCount = 0;
 
         foreach ($approvals as $approval) {
             $request = $approval->approvalRequest;
             $approver = $approval->approver;
 
-            if (! $request || ! $approver) {
+            if (! $request || ! $approver || ! $policy->canDecide($request, $approver)) {
                 continue;
             }
 
             $stageStartedAt = Carbon::parse($approval->stage_started_at);
             $hoursStuck = (int) $stageStartedAt->diffInHours(Carbon::now());
 
-            // Эскалация админам
-            if ($stageStartedAt->lessThanOrEqualTo($escalateThreshold)) {
-                $escalateCount += $notifier->sendToRoles(
-                    ['admin'],
-                    'bot.dl_stuck_escalation',
-                    [
-                        'id' => $request->id,
-                        'name' => $request->name ?? '—',
-                        'approver' => $approver->full_name ?? "id={$approver->id}",
-                        'hours' => $hoursStuck,
-                    ]
-                );
-            }
-
-            // Напоминание самому approver-у
-            if (!app(\App\Services\ApprovalParticipantPolicy::class)->canDecide($request, $approver)) continue;
-            $notifier->send($approver, 'bot.dl_stuck_approver', [
+            $delivered = $notifier->send($approver, 'bot.dl_stuck_approver', [
                 'id' => $request->id,
+                'approval_id' => $approval->id,
                 'name' => $request->name ?? '—',
                 'hours' => $hoursStuck,
-            ]);
+            ], function (User $recipient) use ($request, $approval, $policy) {
+                $currentRequest = $request->fresh();
+                $currentApproval = $approval->fresh();
 
-            $approval->notified_at = Carbon::now();
+                return $currentRequest?->status === RequestStatus::PENDING_APPROVAL
+                    && $currentApproval?->status === 'pending'
+                    && $currentApproval->level === $currentRequest->expected_approval_level
+                    && $currentApproval->approver_id === $recipient->id
+                    && $policy->canDecide($currentRequest, $recipient);
+            });
+
+            if (! $delivered) {
+                continue;
+            }
+
+            $approval->notified_at = now();
             $approval->save();
             $remindCount++;
         }
 
-        Log::info("NotifyStuckApprovalsJob done: reminded={$remindCount}, escalated={$escalateCount}");
+        Log::info("NotifyStuckApprovalsJob done: reminded={$remindCount}");
     }
 }

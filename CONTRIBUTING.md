@@ -1,6 +1,6 @@
 # Участие в разработке
 
-Спасибо за помощь с OpenApproval. Первая открытая версия имеет статус beta:
+Спасибо за помощь с OpenApproval. OpenApproval доступен в beta:
 интерфейсы и инструкции установки могут меняться.
 
 ## Начало работы
@@ -25,9 +25,9 @@
 ## Проверки
 
 ```bash
+npm run build
 npm run lint:check
 npx vue-tsc --noEmit
-npm run build
 node --test tests/*.test.mjs
 php artisan test --filter='^(?!.*Tracker)'
 composer audit --locked
@@ -49,17 +49,6 @@ Composer оставляет только Google API `Sheets` и `Drive`, нео�
 Код распространяется по [MIT](LICENSE). Отправляйте только код и материалы,
 которые вы вправе предоставить под этой лицензией.
 
-## Известные предупреждения инструментов
-
-На 21 октября 2026 года `composer audit --locked` и
-`npm audit --omit=dev` не сообщают об известных уязвимостях. Полный `npm audit`
-содержит шесть предупреждений в инструментах разработки: четыре high
-в цепочке `@vue/eslint-config-typescript → fast-glob → micromatch → braces`
-и два moderate в `eslint-plugin-vue → postcss-selector-parser`.
-
-Это две причины, распространяющиеся на шесть пакетов:
-[braces](https://github.com/advisories/GHSA-vfj7-8cjw-p6xm) и
-[postcss-selector-parser](https://github.com/advisories/GHSA-rj75-hqrm-r3gf).
-Автоматический `npm audit fix --force` меняет совместимость инструментов;
-не применяйте его без проверки lint/typecheck/build. CI проверяет production
-дерево, а полный аудит нужно пересматривать при обновлении инструментов.
+CI проверяет зависимости PHP по lock-файлу и зависимости JavaScript,
+которые используются в рабочей установке. Полный `npm audit` также проверяет
+инструменты разработки.

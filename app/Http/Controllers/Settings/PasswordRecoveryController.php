@@ -37,12 +37,23 @@ class PasswordRecoveryController extends Controller
             if ($matches->count() !== 1 || ! $matches->first()->isApproved() || ! $matches->first()->telegram_id) {
                 return;
             }
-            $user = $matches->first();
-            $token = Str::random(64);
-            $hash = hash('sha256', $token);
-            DB::table('web_password_recoveries')->updateOrInsert(['user_id' => $user->id], [
-                'token_hash' => $hash, 'expires_at' => now()->addMinutes(30),
-            ]);
+            $issued = DB::transaction(function () use ($matches) {
+                $user = User::whereKey($matches->first()->id)->lockForUpdate()->first();
+                if (! $user?->isApproved() || ! $user->telegram_id) {
+                    return null;
+                }
+                $token = Str::random(64);
+                $hash = hash('sha256', $token);
+                DB::table('web_password_recoveries')->updateOrInsert(['user_id' => $user->id], [
+                    'token_hash' => $hash, 'expires_at' => now()->addMinutes(30),
+                ]);
+
+                return [$user, $token, $hash];
+            });
+            if ($issued === null) {
+                return;
+            }
+            [$user, $token, $hash] = $issued;
             try {
                 foreach (app(\App\Services\TelegramNotificationMessage::class)->translatedPages('notifications.password_recovery', ['url' => route('password.reset', $token)], $user->lang ?? 'ru') as $page) {
                     app(Nutgram::class)->sendMessage(text: $page, chat_id: $user->telegram_id, parse_mode: 'HTML');
@@ -65,22 +76,22 @@ class PasswordRecoveryController extends Controller
     {
         $data = $request->validate(['token' => 'required|string|size:64', 'password' => $this->passwordRules()]);
         DB::transaction(function () use ($data) {
-            $recovery = DB::table('web_password_recoveries')->where('token_hash', hash('sha256', $data['token']))->lockForUpdate()->first();
+            $hash = hash('sha256', $data['token']);
+            $candidate = DB::table('web_password_recoveries')->where('token_hash', $hash)->first();
+            if (! $candidate) {
+                throw ValidationException::withMessages(['token' => 'Ссылка недействительна или истекла. Запросите новую.']);
+            }
+            // All credential writers lock the user before recovery rows.
+            $user = User::whereKey($candidate->user_id)->lockForUpdate()->firstOrFail();
+            $recovery = DB::table('web_password_recoveries')->where('user_id', $user->id)
+                ->where('token_hash', $hash)->lockForUpdate()->first();
             if (! $recovery || now()->gte($recovery->expires_at)) {
                 throw ValidationException::withMessages(['token' => 'Ссылка недействительна или истекла. Запросите новую.']);
             }
-            $user = User::whereKey($recovery->user_id)->lockForUpdate()->firstOrFail();
             if (! $user->isApproved()) {
                 throw ValidationException::withMessages(['token' => 'Аккаунт не одобрен.']);
             }
-            $user->forceFill([
-                'password' => $data['password'], 'password_change_required' => false, 'password_change_due_at' => null,
-                'telegram_link_token_hash' => null, 'telegram_link_expires_at' => null,
-            ])->save();
-            $user->setRememberToken(Str::random(60));
-            $user->save();
-            DB::table('sessions')->where('user_id', $user->id)->delete();
-            DB::table('web_password_recoveries')->where('user_id', $user->id)->delete();
+            app(\App\Services\PasswordChangeService::class)->replace($user, $data['password']);
         });
 
         return redirect()->route('login')->with('status', 'Пароль изменён. Войдите с новым паролем.');

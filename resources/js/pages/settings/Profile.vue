@@ -10,6 +10,8 @@ import { Label } from '@/components/ui/label';
 import AppLayout from '@/layouts/AppLayout.vue';
 import SettingsLayout from '@/layouts/settings/Layout.vue';
 import { edit } from '@/routes/profile';
+import { store as telegramLinkRoute } from '@/routes/telegram-link';
+import { edit as passwordSettingsRoute } from '@/routes/user-password';
 import type { BreadcrumbItem } from '@/types';
 
 type Props = {
@@ -60,7 +62,7 @@ const user = computed(() => page.props.auth.user);
                         Срок: {{ passwordChangeNotice.deadline }}.
                     </p>
                     <Link
-                        href="/settings/password"
+                        :href="passwordSettingsRoute().url"
                         class="mt-3 inline-block font-semibold underline"
                         >Изменить пароль</Link
                     >
@@ -70,10 +72,13 @@ const user = computed(() => page.props.auth.user);
                     <p class="mt-2 text-sm">
                         Создайте одноразовый код и отправьте боту команду ниже.
                         Код действует 10 минут. Если открыт диалог регистрации,
-                        сначала отправьте /cancel.
+                        сначала отправьте
+                        <code class="rounded bg-muted px-1 font-mono"
+                            >/cancel</code
+                        >.
                     </p>
                     <Form
-                        action="/settings/telegram-link"
+                        :action="telegramLinkRoute().url"
                         method="post"
                         class="mt-3"
                         v-slot="{ processing, errors }"

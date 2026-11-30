@@ -2,7 +2,10 @@
 
 namespace App\Http\Middleware;
 
+use App\Models\ApprovalRequest;
+use App\Models\User;
 use Illuminate\Http\Request;
+use Inertia\Inertia;
 use Inertia\Middleware;
 
 class HandleInertiaRequests extends Middleware
@@ -40,7 +43,18 @@ class HandleInertiaRequests extends Middleware
         return [
             ...parent::share($request),
             'name' => config('app.name'),
+            'navigationCounts' => Inertia::always(fn () => [
+                'approvals' => $user?->isApproved() ? ApprovalRequest::awaitingDecisionBy($user)->count() : 0,
+                'registrations' => $user?->isApproved() && $user->isAdmin()
+                    ? User::where('account_status', 'pending')->count() : 0,
+            ]),
             'temporaryCredential' => fn () => $request->session()->get('temporary_credential'),
+            // Controllers confirm actions with ->with('success', …). Always sent,
+            // so a partial reload after a redirect does not swallow the message.
+            // 'status' and 'telegram_notice' stay with the pages that render them.
+            'flash' => Inertia::always(fn () => [
+                'success' => $request->session()->get('success'),
+            ]),
             'auth' => [
                 'user' => $user ? [
                     'id' => $user->id,
@@ -97,7 +111,7 @@ class HandleInertiaRequests extends Middleware
     {
         $query = \App\Models\Tracker\Workspace::query()->with([
             'spaces' => fn ($q) => $q->whereNull('archived_at')->orderBy('position'),
-            'spaces.projects' => fn ($q) => $q->whereNull('archived_at')->orderBy('position'),
+            'spaces.projects' => fn ($q) => $q->visibleTo($user)->whereNull('archived_at')->orderBy('position'),
         ]);
 
         if (! $user->isTrackerAdmin()) {

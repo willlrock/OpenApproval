@@ -22,8 +22,9 @@ class ResetUserPassword implements ResetsUserPasswords
             'password' => $this->passwordRules(),
         ])->validate();
 
-        $user->forceFill([
-            'password' => $input['password'],
-        ])->save();
+        \Illuminate\Support\Facades\DB::transaction(function () use ($user, $input) {
+            $user = User::whereKey($user->id)->lockForUpdate()->firstOrFail();
+            app(\App\Services\PasswordChangeService::class)->replace($user, $input['password']);
+        });
     }
 }

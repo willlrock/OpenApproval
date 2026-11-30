@@ -12,7 +12,7 @@ class CheckWebRole
     {
         $user = $request->user();
 
-        if (!$user || !$user->hasRole($roles)) {
+        if (! $user || ! $user->hasRole($roles)) {
             abort(403, 'У вас нет доступа к этому разделу.');
         }
 

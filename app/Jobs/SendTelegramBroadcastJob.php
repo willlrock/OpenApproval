@@ -48,19 +48,27 @@ class SendTelegramBroadcastJob implements ShouldQueue
     public function handle(Nutgram $bot): void
     {
         $broadcast = TelegramBroadcast::find($this->broadcastId);
-        if (! $broadcast || ! in_array($broadcast->status, ['queued', 'sending', 'completed'])) {
+        if (! $broadcast || ! in_array($broadcast->status, ['queued', 'sending', 'completed', 'access_revoked'], true)) {
             return;
         }
 
-        if ($broadcast->status === 'completed') {
+        if (in_array($broadcast->status, ['completed', 'access_revoked'], true)) {
             $this->report($bot, $broadcast);
 
             return;
         }
 
-        $broadcast->update(['status' => 'sending']);
+        TelegramBroadcast::whereKey($broadcast->id)->where('status', 'queued')->update(['status' => 'sending']);
         $end = min($broadcast->cursor + 5, count($broadcast->recipients));
         while ($broadcast->cursor < $end) {
+            $sender = User::find($broadcast->created_by);
+            if ($broadcast->refresh()->status === 'access_revoked' || ! $sender?->isApproved() || ! $sender->isAdmin()) {
+                $broadcast->update(['status' => 'access_revoked']);
+                $this->report($bot, $broadcast);
+
+                return;
+            }
+
             $chatId = (int) $broadcast->recipients[$broadcast->cursor];
             $eligible = User::where('telegram_id', $chatId)->where('account_status', 'approved')->where('is_active', true)->exists();
             $sent = false;
@@ -99,8 +107,8 @@ class SendTelegramBroadcastJob implements ShouldQueue
             return;
         }
 
-        $broadcast->update(['status' => 'completed']);
-        $this->report($bot, $broadcast);
+        TelegramBroadcast::whereKey($broadcast->id)->where('status', 'sending')->update(['status' => 'completed']);
+        $this->report($bot, $broadcast->refresh());
     }
 
     private function report(Nutgram $bot, TelegramBroadcast $broadcast): void
@@ -154,7 +162,8 @@ class SendTelegramBroadcastJob implements ShouldQueue
             return;
         }
 
-        $broadcast->update(['status' => 'failed']);
+        TelegramBroadcast::whereKey($broadcast->id)->whereIn('status', ['queued', 'sending'])->update(['status' => 'failed']);
+        $broadcast->refresh();
         Log::error('Telegram broadcast stopped', ['broadcast_id' => $broadcast->id]);
         try {
             $this->report(app(Nutgram::class), $broadcast);

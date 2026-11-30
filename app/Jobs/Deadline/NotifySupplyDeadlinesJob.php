@@ -33,7 +33,7 @@ class NotifySupplyDeadlinesJob implements ShouldQueue
         $until = (clone $now)->addDays($warnDays);
 
         $requests = ApprovalRequest::query()
-            ->with('applicant')
+            ->with(['applicant', 'supplyApplicant'])
             ->awaitingDelivery()
             ->whereDate('deadline_from_supplier', '>=', today())
             ->whereDate('deadline_from_supplier', '<=', $until)
@@ -46,22 +46,10 @@ class NotifySupplyDeadlinesJob implements ShouldQueue
                 'id' => $req->id,
                 'name' => $req->name ?? '—',
                 'date' => $req->deadline_from_supplier->format('d.m.Y'),
-                'days' => max(1, (int) $now->diffInDays($req->deadline_from_supplier, false)),
+                'days' => (int) $now->copy()->startOfDay()->diffInDays($req->deadline_from_supplier->copy()->startOfDay(), false),
             ];
 
-            // Снабжению
-            $sent += $notifier->sendToRoles(
-                ['supplier'],
-                'bot.dl_supply_warn_supplier',
-                $params
-            );
-
-            // Заявителю
-            if ($req->applicant) {
-                if ($notifier->send($req->applicant, 'bot.dl_supply_warn_applicant', $params)) {
-                    $sent++;
-                }
-            }
+            $sent += $notifier->sendToSupplyParticipants($req, $params);
         }
 
         Log::info("NotifySupplyDeadlinesJob done: messages_sent={$sent}");

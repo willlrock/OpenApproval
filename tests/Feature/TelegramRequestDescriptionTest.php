@@ -3,6 +3,7 @@
 use App\Models\ApprovalRequest;
 use App\Services\RequestDescriptionMessage;
 use App\Telegram\Conversations\MyRequests;
+use App\Telegram\RequestCard;
 use SergiX44\Nutgram\Nutgram;
 use SergiX44\Nutgram\Telegram\Types\Inline\CallbackQuery;
 
@@ -62,4 +63,11 @@ test('long descriptions are escaped and paginated without losing text', function
 test('requests without any description display a dash', function () {
     expect(app(RequestDescriptionMessage::class)->pages($this->request, 'ru'))
         ->toBe([__('bot.my_detail_desc', ['desc' => '—'], 'ru')]);
+});
+
+test('the request card displays a dash for an unknown payment method', function () {
+    $this->request->transaction_type = 'legacy';
+
+    expect(RequestCard::facts($this->request, 'ru', withMethod: true))
+        ->toContain(__('bot.my_detail_method', ['method' => '—'], 'ru'));
 });

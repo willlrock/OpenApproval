@@ -2,7 +2,9 @@
 
 namespace App\Services;
 
+use App\Exceptions\RequestNotificationAccessChanged;
 use App\Models\ApprovalRequest;
+use App\Support\RequestStatus;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -10,8 +12,6 @@ use Illuminate\Support\Facades\Storage;
 use SergiX44\Nutgram\Nutgram;
 use SergiX44\Nutgram\Telegram\Exceptions\TelegramException;
 use SergiX44\Nutgram\Telegram\Types\Internal\InputFile;
-use SergiX44\Nutgram\Telegram\Types\Keyboard\InlineKeyboardButton;
-use SergiX44\Nutgram\Telegram\Types\Keyboard\InlineKeyboardMarkup;
 
 class RequestCreationNotifier
 {
@@ -20,7 +20,7 @@ class RequestCreationNotifier
     {
         DB::table('request_creation_notifications')->updateOrInsert(['approval_request_id' => $request->id], [
             'revision' => $request->revision, 'created_at' => now(), 'delivered_at' => null,
-            'last_attempt_at' => null, 'completed_steps' => '[]',
+            'last_attempt_at' => null, 'completed_steps' => json_encode($request->expected_approval_level === 1 ? [] : ['level:'.$request->expected_approval_level]),
         ]);
     }
 
@@ -38,25 +38,48 @@ class RequestCreationNotifier
                 $delivery->update(['last_attempt_at' => now()]);
                 $request = ApprovalRequest::with(['approvals.approver', 'applicant', 'project', 'items', 'attachments'])->find($id);
                 if ($request && $request->revision !== (int) $notice->revision) {
-                    return;
-                }
-                if (! $request || $request->status !== 'pending_approval' || $request->expected_approval_level !== 1) {
                     $delivery->update(['delivered_at' => now()]);
 
                     return;
                 }
-                $approval = $request->approvals->firstWhere('level', 1);
+                $steps = json_decode($notice->completed_steps ?? '[]', true);
+                $level = 1;
+                foreach ($steps as $key) {
+                    if (str_starts_with($key, 'level:')) {
+                        $level = (int) substr($key, 6);
+                    }
+                }
+                if (! $request || $request->status !== RequestStatus::PENDING_APPROVAL || $request->expected_approval_level !== $level) {
+                    $delivery->update(['delivered_at' => now()]);
+
+                    return;
+                }
+                $approval = $request->approvals->firstWhere('level', $level);
                 $approver = $approval?->approver;
-                if (! $approver?->telegram_id || ! app(ApprovalParticipantPolicy::class)->canDecide($request, $approver)) {
+                if ($approver && ! $approver->telegram_id && app(ApprovalParticipantPolicy::class)->canDecide($request, $approver)) {
+                    $delivery->update(['delivered_at' => now()]);
+
+                    return;
+                }
+                if (! $approver || ! app(ApprovalParticipantPolicy::class)->canDecide($request, $approver)) {
                     return;
                 }
                 $lang = $approver->lang ?? 'ru';
                 $steps = json_decode($notice->completed_steps ?? '[]', true);
-                $checkpoint = function (string $key, callable $action) use ($delivery, &$steps): void {
+                $checkpoint = function (string $key, callable $action) use ($delivery, $id, $notice, $request, $approver, &$steps): void {
                     if (in_array($key, $steps, true)) {
                         return;
                     }
-                    $action();
+                    app(RequestNotificationAccess::class)->assertCanSend($request, $approver, 'decision', (int) $notice->revision);
+                    try {
+                        $action();
+                    } catch (\Throwable $error) {
+                        app(TelegramBotAvailability::class)->recordFailure($approver, $error);
+                        app(RequestDeliveryStatus::class)->failed('creation', $id, (int) $notice->revision, $key, $error);
+                        throw $error;
+                    }
+                    app(TelegramBotAvailability::class)->recordSuccess($approver);
+                    app(RequestDeliveryStatus::class)->succeeded('creation', $id, (int) $notice->revision, $key);
                     $steps[] = $key;
                     if (! $delivery->update(['completed_steps' => json_encode($steps)])) {
                         throw new \RuntimeException('Notification revision changed during delivery.');
@@ -66,11 +89,8 @@ class RequestCreationNotifier
                 $pages = app(ApprovalNotificationMessage::class)->pages($request, $lang, true);
                 foreach ($pages as $index => $page) {
                     $last = $index === array_key_last($pages);
-                    $checkpoint('revision:'.$request->revision.':page:'.$index, function () use ($bot, $approver, $page, $last, $lang, $id, $request, $approval): void {
-                        $keyboard = $last ? InlineKeyboardMarkup::make()->addRow(
-                            InlineKeyboardButton::make(__('bot.notify_approve_btn', [], $lang), callback_data: "approve:{$id}_{$request->revision}"),
-                            InlineKeyboardButton::make(__('bot.notify_reject_btn', [], $lang), callback_data: "reject:{$id}_{$request->revision}")
-                        )->addRow(InlineKeyboardButton::make(__('notifications.open_request', [], $lang), url: route('requests.detail', $id))) : null;
+                    $checkpoint('revision:'.$request->revision.':page:'.$index, function () use ($bot, $approver, $page, $last, $lang, $request, $approval): void {
+                        $keyboard = $last ? \App\Telegram\DecisionKeyboard::make($request, $lang) : null;
                         $bot->sendMessage($page, chat_id: $approver->telegram_id, parse_mode: 'HTML', reply_markup: $keyboard);
                         if ($last) {
                             $approval->update(['notified_at' => now()]);
@@ -86,6 +106,9 @@ class RequestCreationNotifier
                 }
                 $delivery->update(['delivered_at' => now()]);
             });
+        } catch (RequestNotificationAccessChanged) {
+            // No unsent step is checkpointed; a retry re-evaluates the route.
+            return;
         } catch (\Throwable $error) {
             Log::warning('telegram.request_notification_pending_retry', [
                 'request_id' => $id, 'error_type' => $error::class, 'error_code' => $error->getCode(),
@@ -114,6 +137,7 @@ class RequestCreationNotifier
                 }
                 if ($attachment->telegram_file_id && in_array($attachment->file_type, ['jpg', 'jpeg', 'png'])) {
                     try {
+                        app(RequestNotificationAccess::class)->assertCanSend($request, $approver, 'decision');
                         $bot->sendPhoto($file, chat_id: $approver->telegram_id, caption: $caption);
                     } catch (TelegramException $error) {
                         // Legacy image documents were stored as jpg, but Telegram cannot
@@ -121,15 +145,24 @@ class RequestCreationNotifier
                         if ($error->getCode() !== 400) {
                             throw $error;
                         }
+                        app(RequestNotificationAccess::class)->assertCanSend($request, $approver, 'decision');
                         $metadata = $bot->getFile($file);
-                        if (! str_starts_with($metadata?->file_path ?? '', 'documents/')) {
+                        if (! str_starts_with($metadata->file_path ?? '', 'documents/')) {
                             throw $error;
                         }
+                        app(RequestNotificationAccess::class)->assertCanSend($request, $approver, 'decision');
                         $bot->sendDocument($file, chat_id: $approver->telegram_id, caption: $caption);
                     }
                 } else {
+                    app(RequestNotificationAccess::class)->assertCanSend($request, $approver, 'decision');
                     $bot->sendDocument($file, chat_id: $approver->telegram_id, caption: $caption);
                 }
+            } catch (RequestNotificationAccessChanged $error) {
+                if ($strict) {
+                    throw $error;
+                }
+
+                return;
             } catch (\Throwable $error) {
                 if ($strict) {
                     throw $error;

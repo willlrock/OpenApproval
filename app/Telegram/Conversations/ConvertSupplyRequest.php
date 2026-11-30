@@ -2,7 +2,10 @@
 
 namespace App\Telegram\Conversations;
 
-use App\Concerns\ConversationHelpers;
+use App\Concerns\ApproverChainSteps;
+use App\Concerns\PaymentScheduleSteps;
+use App\Concerns\ResilientCallbackAcknowledgements;
+use App\Concerns\ResilientTelegramReplies;
 use App\Helpers\BotLang;
 use App\Models\ApprovalRequest;
 use App\Models\RequestItem;
@@ -15,7 +18,10 @@ use SergiX44\Nutgram\Telegram\Types\Keyboard\InlineKeyboardMarkup;
 
 class ConvertSupplyRequest extends Conversation
 {
-    use ConversationHelpers;
+    use ApproverChainSteps;
+    use PaymentScheduleSteps;
+    use ResilientCallbackAcknowledgements;
+    use ResilientTelegramReplies;
 
     public ?int $requestId = null;
 
@@ -35,29 +41,17 @@ class ConvertSupplyRequest extends Conversation
 
     public ?string $deadlineDate = null;
 
+    public ?string $supplierDeadlineDate = null;
+
     public ?string $factualDeliveryDate = null;
 
     public ?string $transactionType = null;
 
     public ?int $editingItemId = null;
 
-    public array $approvers = [];
-
     public array $itemPrices = [];
 
     public ?int $pricingItemId = null;
-
-    public bool $isPrepayment = false;
-
-    public int $totalTranches = 0;
-
-    public array $tranches = [];
-
-    public ?float $currentTrancheVal = null;
-
-    public ?float $currentTranchePercent = null;
-
-    public ?string $currentTrancheDate = null;
 
     // ── Start ─────────────────────────────────────────────────────────────────
 
@@ -70,8 +64,8 @@ class ConvertSupplyRequest extends Conversation
             $this->projectId = $request->project_id;
             $this->revision = $request->revision;
             $this->showItemsForEdit($bot, $request->load(['items', 'applicant', 'project']));
-        } catch (\Throwable) {
-            $bot->sendMessage('Заявка недоступна или уже обработана.');
+        } catch (\Throwable $error) {
+            $this->sendConversationMessage($bot, app(\App\Services\TelegramOperationErrors::class)->message($error, 'bot.supply_unavailable', $actor->lang ?? 'ru', 'supply.start'));
             $this->end();
         }
     }
@@ -83,7 +77,7 @@ class ConvertSupplyRequest extends Conversation
         $lang = BotLang::getLang($bot);
 
         $summary = __('bot.conv_header', ['id' => $request->id], $lang)."\n\n";
-        $summary .= __('bot.notify_project', ['name' => htmlspecialchars($request->project?->name ?? 'N/A')], $lang)."\n";
+        $summary .= __('bot.notify_project', ['name' => htmlspecialchars($request->project->name ?? 'N/A')], $lang)."\n";
         $summary .= __('bot.conv_initiator', ['name' => htmlspecialchars($request->applicant->full_name ?? '')], $lang)."\n";
         $summary .= __('bot.conv_applicant_phone', ['phone' => $request->applicant->phone ?? __('bot.cb_phone_not_set', [], $lang)], $lang)."\n\n";
         $summary .= __('bot.conv_items_header', [], $lang)."\n";
@@ -108,7 +102,7 @@ class ConvertSupplyRequest extends Conversation
         $keyboard->addRow(InlineKeyboardButton::make(__('bot.conv_continue_btn', [], $lang), callback_data: 'edit_qty:done'));
         $this->withCancelButton($keyboard, $bot);
 
-        $bot->sendMessage($summary, parse_mode: 'HTML', reply_markup: $keyboard);
+        $this->sendConversationMessage($bot, $summary, parse_mode: 'HTML', reply_markup: $keyboard);
         $this->next('handleEditChoice');
     }
 
@@ -119,7 +113,7 @@ class ConvertSupplyRequest extends Conversation
             if ($this->isCancelled($bot)) {
                 return;
             }
-            $bot->sendMessage(__('bot.conv_use_btns', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.conv_use_btns', [], $lang));
 
             return;
         }
@@ -127,7 +121,7 @@ class ConvertSupplyRequest extends Conversation
         if ($data === 'global:cancel') {
             return;
         }
-        $bot->answerCallbackQuery();
+        $this->acknowledgeCallback($bot);
 
         if ($data === 'edit_qty:done') {
             $this->askPrices($bot);
@@ -139,12 +133,13 @@ class ConvertSupplyRequest extends Conversation
             $itemId = (int) explode(':', $data)[1];
             $item = RequestItem::find($itemId);
             if (! $item || $item->approval_request_id !== $this->requestId) {
-                $bot->sendMessage(__('bot.conv_item_not_found', [], $lang));
+                $this->sendConversationMessage($bot, __('bot.conv_item_not_found', [], $lang));
 
                 return;
             }
             $this->editingItemId = $itemId;
-            $bot->sendMessage(
+            $this->sendConversationMessage(
+                $bot,
                 __('bot.conv_item_edit', [
                     'name' => htmlspecialchars($item->name),
                     'qty' => $item->quantity,
@@ -165,7 +160,7 @@ class ConvertSupplyRequest extends Conversation
         if (! $request) {
             return;
         }
-        $value = $this->validatePositiveNumber($bot, $bot->message()?->text, 'Количество');
+        $value = $this->validatePositiveNumber($bot, $bot->message()?->text, __('bot.field_qty', [], BotLang::getLang($bot)));
         if ($value === null) {
             return;
         }
@@ -196,7 +191,8 @@ class ConvertSupplyRequest extends Conversation
                 $filled = count($this->itemPrices);
                 $total = $request->items->count();
 
-                $bot->sendMessage(
+                $this->sendConversationMessage(
+                    $bot,
                     __('bot.conv_price_prompt', [
                         'filled' => $filled,
                         'total' => $total,
@@ -224,7 +220,7 @@ class ConvertSupplyRequest extends Conversation
         if (! $request) {
             return;
         }
-        $value = $this->validatePositiveNumber($bot, $bot->message()?->text, 'Цена');
+        $value = $this->validatePositiveNumber($bot, $bot->message()?->text, __('bot.field_price', [], BotLang::getLang($bot)));
         if ($value === null || ! $request->items->contains('id', $this->pricingItemId)) {
             return;
         }
@@ -249,7 +245,7 @@ class ConvertSupplyRequest extends Conversation
             );
         $this->withCancelButton($keyboard, $bot);
 
-        $bot->sendMessage(__('bot.conv_select_currency', [], $lang), reply_markup: $keyboard);
+        $this->sendConversationMessage($bot, __('bot.conv_select_currency', [], $lang), reply_markup: $keyboard);
         $this->next('handleCurrency');
     }
 
@@ -260,7 +256,7 @@ class ConvertSupplyRequest extends Conversation
             if ($this->isCancelled($bot)) {
                 return;
             }
-            $bot->sendMessage(__('bot.conv_select_btns', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.conv_select_btns', [], $lang));
 
             return;
         }
@@ -273,7 +269,7 @@ class ConvertSupplyRequest extends Conversation
         }
 
         $this->currency = explode(':', $data)[1];
-        $bot->answerCallbackQuery();
+        $this->acknowledgeCallback($bot);
         $this->askSupplier($bot);
     }
 
@@ -282,7 +278,8 @@ class ConvertSupplyRequest extends Conversation
     protected function askSupplier(Nutgram $bot)
     {
         $lang = BotLang::getLang($bot);
-        $bot->sendMessage(
+        $this->sendConversationMessage(
+            $bot,
             __('bot.conv_enter_supplier', [], $lang),
             reply_markup: $this->cancelButton($bot)
         );
@@ -301,7 +298,12 @@ class ConvertSupplyRequest extends Conversation
 
             // Persist a new supplier only when the complete conversion commits.
             if ($data === 'sup:new') {
-                $bot->answerCallbackQuery();
+                $this->acknowledgeCallback($bot);
+                if ($error = \App\Support\SupplierRules::error(['name' => $this->supplierName])) {
+                    $this->sendConversationMessage($bot, $error);
+
+                    return;
+                }
                 $this->supplierId = null;
                 $this->supplierInn = null;
                 $this->askDeadline($bot);
@@ -317,8 +319,9 @@ class ConvertSupplyRequest extends Conversation
                     $this->supplierName = $supplier->name;
                     $this->supplierInn = $supplier->inn;
                     $this->supplierId = $supplier->id;
-                    $bot->answerCallbackQuery();
-                    $bot->sendMessage(
+                    $this->acknowledgeCallback($bot);
+                    $this->sendConversationMessage(
+                        $bot,
                         __('bot.conv_supplier_from_db', ['name' => htmlspecialchars($this->supplierName)], $lang),
                         parse_mode: 'HTML'
                     );
@@ -338,36 +341,45 @@ class ConvertSupplyRequest extends Conversation
         $text = $bot->message()?->text;
 
         if (! $text) {
-            $bot->sendMessage(__('bot.conv_enter_sup_text', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.conv_enter_sup_text', [], $lang));
 
             return;
         }
 
-        $suppliers = Supplier::where('name', 'LIKE', '%'.trim($text).'%')->limit(5)->get();
+        if ($error = \App\Support\SupplierRules::error(['name' => trim($text)])) {
+            $this->sendConversationMessage($bot, $error);
+
+            return;
+        }
+        $suppliers = \App\Telegram\SupplierSuggestions::search($text);
 
         if ($suppliers->isNotEmpty()) {
-            $keyboard = InlineKeyboardMarkup::make();
-            foreach ($suppliers as $s) {
-                $keyboard->addRow(InlineKeyboardButton::make("🏢 {$s->name}", callback_data: "sup:{$s->id}"));
-            }
-            $keyboard->addRow(InlineKeyboardButton::make(
-                __('bot.conv_supplier_keep', ['text' => $text], $lang),
-                callback_data: 'sup:new'
-            ));
+            $keyboard = \App\Telegram\SupplierSuggestions::keyboard($suppliers, __('bot.conv_supplier_keep', ['text' => $text], $lang));
             $this->withCancelButton($keyboard, $bot);
 
-            $bot->sendMessage(
+            // «Keep as typed» (sup:new) reads this name in the next update:
+            // Nutgram stores the dialog only in next(), so save it here.
+            $this->supplierName = trim($text);
+            $this->next('handleSupplier');
+            $this->sendConversationMessage(
+                $bot,
                 __('bot.conv_supplier_search', ['text' => $text], $lang),
                 reply_markup: $keyboard
             );
-            $this->supplierName = trim($text);
 
             return;
         }
 
         // No matches — create directly
         $this->supplierName = trim($text);
-        $supplierRecord = Supplier::firstOrCreate(['name' => $this->supplierName]);
+        try {
+            $supplierRecord = app(\App\Services\SupplierDirectory::class)->resolve(['name' => $this->supplierName]);
+        } catch (\Illuminate\Validation\ValidationException) {
+            $this->sendConversationMessage($bot, __('bot.supplier_identity_conflict', [], $lang));
+
+            return;
+        }
+        $this->supplierName = $supplierRecord->name;
         $this->supplierInn = $supplierRecord->inn;
         $this->supplierId = $supplierRecord->id;
 
@@ -377,7 +389,8 @@ class ConvertSupplyRequest extends Conversation
     protected function askDeadline(Nutgram $bot)
     {
         $lang = BotLang::getLang($bot);
-        $bot->sendMessage(
+        $this->sendConversationMessage(
+            $bot,
             __('bot.conv_deadline_prompt', [], $lang),
             parse_mode: 'HTML',
             reply_markup: $this->cancelButton($bot)
@@ -391,32 +404,52 @@ class ConvertSupplyRequest extends Conversation
             return;
         }
         $lang = BotLang::getLang($bot);
-        $text = trim($bot->message()?->text ?? '');
+        $date = $this->parseFutureDate($bot, trim($bot->message()->text ?? ''));
+        if ($date === null) {
+            return;
+        }
+        $this->deadlineDate = $date->format('Y-m-d H:i:s');
 
-        try {
-            $date = \Carbon\Carbon::createFromFormat('d.m.Y', $text)->startOfDay();
-            if ($date->isPast() && ! $date->isToday()) {
-                $bot->sendMessage(__('bot.date_past_error', [], $lang));
+        $this->sendConversationMessage(
+            $bot,
+            __('bot.conv_supply_deadline_prompt', [], $lang),
+            parse_mode: 'HTML',
+            reply_markup: $this->cancelButton($bot)
+        );
+        $this->next('handleSupplyDeadline');
+    }
 
-                return;
-            }
-            $this->deadlineDate = $date->format('Y-m-d H:i:s');
-        } catch (\Exception $e) {
-            $bot->sendMessage(__('bot.date_format_error', [], $lang));
+    public function handleSupplyDeadline(Nutgram $bot)
+    {
+        if ($this->isCancelled($bot)) {
+            return;
+        }
+        $lang = BotLang::getLang($bot);
+        $text = trim($bot->message()->text ?? '');
+        $validator = \Illuminate\Support\Facades\Validator::make(['date' => $text], [
+            'date' => 'required|date_format:d.m.Y|after_or_equal:today',
+        ]);
+        if ($validator->fails()) {
+            $this->sendConversationMessage($bot, __('bot.pay_promise_date_invalid', [], $lang));
 
             return;
         }
-
+        $this->supplierDeadlineDate = \Carbon\Carbon::createFromFormat('!d.m.Y', $text)->toDateString();
         $this->askFactualDelivery($bot);
     }
 
     protected function askFactualDelivery(Nutgram $bot)
     {
         $lang = BotLang::getLang($bot);
-        $bot->sendMessage(
+        $keyboard = InlineKeyboardMarkup::make()->addRow(InlineKeyboardButton::make(
+            __('bot.conv_delivery_pending', [], $lang), callback_data: 'conv_delivery:pending'
+        ));
+        $this->withCancelButton($keyboard, $bot);
+        $this->sendConversationMessage(
+            $bot,
             __('bot.conv_factual_prompt', [], $lang),
             parse_mode: 'HTML',
-            reply_markup: $this->cancelButton($bot)
+            reply_markup: $keyboard
         );
         $this->next('handleFactualDelivery');
     }
@@ -427,22 +460,26 @@ class ConvertSupplyRequest extends Conversation
             return;
         }
         $lang = BotLang::getLang($bot);
-        $text = trim($bot->message()?->text ?? '');
-
-        try {
-            $date = \Carbon\Carbon::createFromFormat('d.m.Y', $text)->startOfDay();
-            if ($date->isPast() && ! $date->isToday()) {
-                $bot->sendMessage(__('bot.date_past_error', [], $lang));
-
+        if ($bot->isCallbackQuery()) {
+            if ($bot->callbackQuery()->data !== 'conv_delivery:pending') {
                 return;
             }
-            $this->factualDeliveryDate = $date->format('Y-m-d H:i:s');
-        } catch (\Exception $e) {
-            $bot->sendMessage(__('bot.date_format_error', [], $lang));
+            $this->acknowledgeCallback($bot);
+            $this->factualDeliveryDate = null;
+            $this->askTransactionType($bot);
 
             return;
         }
+        $text = trim($bot->message()->text ?? '');
+        $validator = \Illuminate\Support\Facades\Validator::make(['date' => $text], [
+            'date' => 'required|date_format:d.m.Y|before_or_equal:today',
+        ]);
+        if ($validator->fails()) {
+            $this->sendConversationMessage($bot, __('bot.conv_factual_date_invalid', [], $lang));
 
+            return;
+        }
+        $this->factualDeliveryDate = \Carbon\Carbon::createFromFormat('!d.m.Y', $text)->toDateString();
         $this->askTransactionType($bot);
     }
 
@@ -456,7 +493,7 @@ class ConvertSupplyRequest extends Conversation
             ->addRow(InlineKeyboardButton::make(__('bot.app_bank_btn', [], $lang), callback_data: 'tx:bank'));
         $this->withCancelButton($keyboard, $bot);
 
-        $bot->sendMessage(__('bot.conv_payment_method', [], $lang), reply_markup: $keyboard);
+        $this->sendConversationMessage($bot, __('bot.conv_payment_method', [], $lang), reply_markup: $keyboard);
         $this->next('handleTransactionType');
     }
 
@@ -467,7 +504,7 @@ class ConvertSupplyRequest extends Conversation
             if ($this->isCancelled($bot)) {
                 return;
             }
-            $bot->sendMessage(__('bot.conv_select_btns', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.conv_select_btns', [], $lang));
 
             return;
         }
@@ -480,7 +517,7 @@ class ConvertSupplyRequest extends Conversation
         }
 
         $this->transactionType = explode(':', $data)[1];
-        $bot->answerCallbackQuery();
+        $this->acknowledgeCallback($bot);
 
         $this->askPrepayment($bot);
     }
@@ -495,308 +532,52 @@ class ConvertSupplyRequest extends Conversation
             );
         $this->withCancelButton($keyboard, $bot);
 
-        $bot->sendMessage(__('bot.conv_prepay_prompt', [], $lang), parse_mode: 'HTML', reply_markup: $keyboard);
+        $this->sendConversationMessage($bot, __('bot.conv_prepay_prompt', [], $lang), parse_mode: 'HTML', reply_markup: $keyboard);
         $this->next('handlePrepayment');
     }
 
-    public function handlePrepayment(Nutgram $bot)
+    // Шаги траншей — App\Concerns\PaymentScheduleSteps (общие с CreateApprovalRequest).
+    protected function paymentScheduleTotal(Nutgram $bot): ?float
     {
-        $lang = BotLang::getLang($bot);
-        if (! $bot->isCallbackQuery()) {
-            if ($this->isCancelled($bot)) {
-                return;
-            }
-            $bot->sendMessage(__('bot.select_from_btns', [], $lang));
+        $request = $this->pendingRequest($bot);
 
-            return;
-        }
-        $data = $bot->callbackQuery()->data;
-        if ($data === 'global:cancel') {
-            return;
-        }
-
-        $bot->answerCallbackQuery();
-
-        if ($data === 'prepay:no') {
-            $this->isPrepayment = false;
-            $this->sendApproversKeyboard($bot);
-
-            return;
-        }
-
-        $this->isPrepayment = true;
-        $bot->sendMessage(__('bot.app_tranches_count', [], $lang));
-        $this->next('handleTranchesCount');
+        return $request ? (float) $request->items->sum('total_price') : null;
     }
 
-    public function handleTranchesCount(Nutgram $bot)
+    // ── Step 6: Approvers — App\Concerns\ApproverChainSteps (shared with CreateApprovalRequest) ──
+
+    protected function approverCandidates(Nutgram $bot): ?\Illuminate\Support\Collection
     {
-        if ($this->isCancelled($bot)) {
-            return;
-        }
-        $lang = BotLang::getLang($bot);
-        $count = $this->validatePositiveNumber($bot, $bot->message()?->text, __('bot.field_tranches_count', [], $lang), integerOnly: true);
-        if ($count === null) {
-            return;
-        }
-
-        if ($count < 2) {
-            $bot->sendMessage(__('bot.app_tranches_min', [], $lang));
-
-            return;
-        }
-
-        $this->totalTranches = $count;
-        $this->askNextTranche($bot);
-    }
-
-    protected function askNextTranche(Nutgram $bot)
-    {
-        $lang = BotLang::getLang($bot);
-        $current = count($this->tranches) + 1;
-        $bot->sendMessage(
-            __('bot.app_tranche_prompt', [
-                'current' => $current,
-                'total' => $this->totalTranches,
-                'currency' => $this->currency,
-            ], $lang),
-            parse_mode: 'HTML',
-            reply_markup: $this->cancelButton($bot)
-        );
-        $this->next('handleTrancheAmount');
-    }
-
-    public function handleTrancheAmount(Nutgram $bot)
-    {
-        if ($this->isCancelled($bot)) {
-            return;
-        }
-        $lang = BotLang::getLang($bot);
-        $text = trim($bot->message()?->text ?? '');
-
         $request = $this->pendingRequest($bot);
         if (! $request) {
-            return;
-        }
-        $grandTotal = $request->items->sum('total_price');
-
-        $percent = null;
-        $amount = null;
-
-        if (str_ends_with($text, '%')) {
-            $val = (float) rtrim($text, '%');
-            if ($val <= 0 || $val > 100) {
-                $bot->sendMessage(__('bot.app_tranche_pct_error', [], $lang));
-
-                return;
-            }
-            $percent = $val;
-            $amount = round(($grandTotal * $percent) / 100, 2);
-        } else {
-            $val = $this->validatePositiveNumber($bot, $text, __('bot.field_tranche_amount', [], $lang));
-            if ($val === null) {
-                return;
-            }
-            $amount = $val;
-        }
-
-        $this->currentTrancheVal = $amount;
-        $this->currentTranchePercent = $percent;
-
-        $bot->sendMessage(
-            __('bot.app_tranche_date', [], $lang),
-            parse_mode: 'HTML',
-            reply_markup: $this->cancelButton($bot)
-        );
-        $this->next('handleTrancheDate');
-    }
-
-    public function handleTrancheDate(Nutgram $bot)
-    {
-        if ($this->isCancelled($bot)) {
-            return;
-        }
-        $lang = BotLang::getLang($bot);
-        $text = trim($bot->message()?->text ?? '');
-
-        try {
-            $date = \Carbon\Carbon::createFromFormat('d.m.Y', $text)->startOfDay();
-            if ($date->isPast() && ! $date->isToday()) {
-                $bot->sendMessage(__('bot.date_past_error', [], $lang));
-
-                return;
-            }
-            $this->currentTrancheDate = $date->format('Y-m-d H:i:s');
-        } catch (\Exception $e) {
-            $bot->sendMessage(__('bot.date_format_error', [], $lang));
-
-            return;
-        }
-
-        $bot->sendMessage(
-            __('bot.app_tranche_comment', [], $lang),
-            parse_mode: 'HTML',
-            reply_markup: $this->cancelButton($bot)
-        );
-        $this->next('handleTrancheComment');
-    }
-
-    public function handleTrancheComment(Nutgram $bot)
-    {
-        if ($this->isCancelled($bot)) {
-            return;
-        }
-        $lang = BotLang::getLang($bot);
-        $text = $this->validateText($bot, $bot->message()?->text, __('bot.field_comment', [], $lang), 255);
-        if ($text === null) {
-            return;
-        }
-
-        $this->tranches[] = [
-            'amount' => $this->currentTrancheVal,
-            'percent' => $this->currentTranchePercent ?? null,
-            'due_date' => $this->currentTrancheDate,
-            'comment' => $text,
-        ];
-
-        if (count($this->tranches) < $this->totalTranches) {
-            $this->askNextTranche($bot);
-        } else {
-            $request = $this->pendingRequest($bot);
-            if (! $request) {
-                return;
-            }
-            $grandTotal = $request->items->sum('total_price');
-            $tranchesTotal = array_sum(array_column($this->tranches, 'amount'));
-
-            if (abs($grandTotal - $tranchesTotal) > 0.01) {
-                $bot->sendMessage(
-                    __('bot.app_tranches_mismatch', [
-                        'tranches' => number_format($tranchesTotal, 2),
-                        'total' => number_format($grandTotal, 2),
-                    ], $lang),
-                    parse_mode: 'HTML'
-                );
-                $this->tranches = [];
-                $this->askNextTranche($bot);
-
-                return;
-            }
-
-            $bot->sendMessage(__('bot.app_tranches_done', [], $lang));
-            $this->sendApproversKeyboard($bot);
-        }
-    }
-
-    // ── Step 6: Approvers ─────────────────────────────────────────────────────
-
-    protected function sendApproversKeyboard(Nutgram $bot)
-    {
-        $lang = BotLang::getLang($bot);
-
-        $request = $this->pendingRequest($bot);
-        if (! $request) {
-            return;
+            return null;
         }
         $actor = User::where('telegram_id', $bot->userId())->firstOrFail();
-        $approvers = app(\App\Services\ApprovalParticipantPolicy::class)->eligible($request->project_id, [$request->applicant_id, $actor->id])
-            ->whereNotIn('users.id', $this->approvers)->get();
 
-        if ($approvers->isEmpty() && empty($this->approvers)) {
-            $bot->sendMessage(__('bot.app_no_approvers_at_all', [], $lang), parse_mode: 'HTML');
-            $this->sendMenu($bot);
-            $this->end();
-
-            return;
-        }
-
-        $keyboard = InlineKeyboardMarkup::make();
-        foreach ($approvers as $user) {
-            $label = htmlspecialchars($user->full_name ?? '');
-            if ($user->title) {
-                $label .= ' ('.htmlspecialchars($user->title).')';
-            }
-            $keyboard->addRow(InlineKeyboardButton::make($label, callback_data: "apr:{$user->id}"));
-        }
-        if (! empty($this->approvers)) {
-            $keyboard->addRow(InlineKeyboardButton::make(__('bot.conv_approver_done_btn', [], $lang), callback_data: 'apr:done'));
-        }
-        $this->withCancelButton($keyboard, $bot);
-
-        $selected = '';
-        if (! empty($this->approvers)) {
-            $selected = "\n\n".__('bot.app_approver_queue', [], $lang)."\n";
-            foreach ($this->approvers as $i => $id) {
-                $u = User::find($id);
-                $selected .= ($i + 1).'. '.htmlspecialchars($u->full_name ?? '').
-                    ($u->title ? " ({$u->title})" : '')."\n";
-            }
-        }
-
-        $bot->sendMessage(
-            __('bot.conv_approver_select', ['level' => count($this->approvers) + 1], $lang).$selected,
-            parse_mode: 'HTML',
-            reply_markup: $keyboard
-        );
-        $this->next('handleApprover');
+        return app(\App\Services\ApprovalParticipantPolicy::class)->eligible($request->project_id, [$request->applicant_id, $actor->id])->get();
     }
 
-    public function handleApprover(Nutgram $bot)
+    protected function approverTexts(): array
     {
-        $lang = BotLang::getLang($bot);
-        if (! $bot->isCallbackQuery()) {
-            if ($this->isCancelled($bot)) {
-                return;
-            }
-            $bot->sendMessage(__('bot.conv_select_btns', [], $lang));
+        return [
+            'done_btn' => 'bot.conv_approver_done_btn', 'select' => 'bot.conv_approver_select',
+            'select_btns' => 'bot.conv_select_btns', 'need_one' => 'bot.conv_need_approver',
+            'already' => 'bot.conv_already_added', 'added' => 'bot.conv_approver_added',
+        ];
+    }
 
+    protected function afterApprovers(Nutgram $bot): void
+    {
+        // A double-tap or retried webhook must not run the conversion twice.
+        if (! $this->claimCallbackOnce($bot, 'conv_done')) {
             return;
         }
-        $data = $bot->callbackQuery()->data;
-        if ($data === 'global:cancel') {
-            return;
+        try {
+            $bot->editMessageReplyMarkup(reply_markup: null);
+        } catch (\Exception $error) {
+            app(\App\Services\TelegramOperationErrors::class)->reportBestEffort($error, 'supply.convert.clear-keyboard');
         }
-        if (! str_starts_with($data, 'apr:')) {
-            return;
-        }
-
-        $value = explode(':', $data)[1];
-        $bot->answerCallbackQuery();
-
-        if ($value === 'done') {
-            if (empty($this->approvers)) {
-                $bot->sendMessage(__('bot.conv_need_approver', [], $lang));
-                $this->sendApproversKeyboard($bot);
-
-                return;
-            }
-            // A double-tap or retried webhook must not run the conversion twice.
-            if (! $this->claimCallbackOnce($bot, 'conv_done')) {
-                return;
-            }
-            try {
-                $bot->editMessageReplyMarkup(reply_markup: null);
-            } catch (\Exception) {
-            }
-            $this->convert($bot);
-
-            return;
-        }
-
-        $approverId = (int) $value;
-        if (in_array($approverId, $this->approvers)) {
-            $bot->sendMessage(__('bot.conv_already_added', [], $lang));
-            $this->sendApproversKeyboard($bot);
-
-            return;
-        }
-        $this->approvers[] = $approverId;
-        $approver = User::find($approverId);
-        $bot->sendMessage(__('bot.conv_approver_added', [
-            'level' => count($this->approvers),
-            'name' => htmlspecialchars($approver->full_name ?? ''),
-        ], $lang));
-        $this->sendApproversKeyboard($bot);
+        $this->convert($bot);
     }
 
     // ── Final: Convert ────────────────────────────────────────────────────────
@@ -808,10 +589,12 @@ class ConvertSupplyRequest extends Conversation
             return;
         }
         try {
-            $request = app(\App\Services\SupplyWorkflow::class)->convert($request->id, User::where('telegram_id', $bot->userId())->firstOrFail(), [
+            $actor = User::where('telegram_id', $bot->userId())->firstOrFail();
+            $request = app(\App\Services\SupplyWorkflow::class)->convert($request->id, $actor, [
                 'revision' => $this->revision, 'currency' => $this->currency, 'supplier_id' => $this->supplierId,
                 'supplier_name' => $this->supplierName, 'transaction_type' => $this->transactionType,
-                'deadline_from_supplier' => $this->deadlineDate ? substr($this->deadlineDate, 0, 10) : null,
+                'deadline_date' => $this->deadlineDate ? substr($this->deadlineDate, 0, 10) : null,
+                'deadline_from_supplier' => $this->supplierDeadlineDate,
                 'factual_delivery_date' => $this->factualDeliveryDate ? substr($this->factualDeliveryDate, 0, 10) : null,
                 'approvers' => $this->approvers,
                 'items' => $request->items->map(fn ($i) => ['id' => $i->id, 'quantity' => $i->quantity, 'price_per_unit' => $i->price_per_unit])->all(),
@@ -819,30 +602,32 @@ class ConvertSupplyRequest extends Conversation
             ]);
         } catch (\Throwable $e) {
             $this->releaseCallbackClaim($bot, 'conv_done');
-            $bot->sendMessage($e instanceof \Illuminate\Validation\ValidationException ? implode("\n", \Illuminate\Support\Arr::flatten($e->errors())) : 'Заявка изменилась или доступ отозван.');
+            $this->sendConversationMessage($bot, app(\App\Services\TelegramOperationErrors::class)->message($e, 'bot.operation_access_changed', $actor->lang ?? \App\Helpers\BotLang::getLang($bot), 'supply.convert'));
 
             return;
         }
         $this->end();
-        $bot->sendMessage('Заявка #'.$request->id.' передана на финансовое согласование.');
+        $this->sendConversationMessage($bot, __('bot.supply_forwarded', ['id' => $request->id], \App\Helpers\BotLang::getLang($bot)));
     }
 
     protected function pendingRequest(Nutgram $bot): ?ApprovalRequest
     {
         try {
-            abort_unless($this->revision, 409);
+            abort_unless((bool) $this->revision, 409);
             $actor = User::where('telegram_id', $bot->userId())->firstOrFail();
             $request = app(\App\Services\SupplyWorkflow::class)->pending($this->requestId, $actor, $this->revision)->load(['items', 'applicant', 'project']);
             foreach ($request->items as $item) {
                 $item->quantity = $this->itemQuantities[$item->id] ?? $item->quantity;
                 $item->price_per_unit = $this->itemPrices[$item->id] ?? $item->price_per_unit;
-                $item->total_price = round($item->quantity * ($item->price_per_unit ?? 0), 2);
+                $item->total_price = \App\Support\RequestAmount::lineTotalCents($item->quantity, $item->price_per_unit ?? 0) / 100;
             }
 
             return $request;
-        } catch (\Throwable) {
-            $bot->sendMessage('Заявка изменилась или доступ отозван. Откройте её заново.');
-            $this->end();
+        } catch (\Throwable $error) {
+            $this->sendConversationMessage($bot, app(\App\Services\TelegramOperationErrors::class)->message($error, 'bot.operation_access_changed', $actor->lang ?? 'ru', 'supply.pending'));
+            if (app(\App\Services\TelegramOperationErrors::class)->expected($error)) {
+                $this->end();
+            }
 
             return null;
         }

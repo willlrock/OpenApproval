@@ -10,7 +10,8 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    command: [tunnel, --no-autoupdate, --metrics, "127.0.0.1:20241", run, --token-file, /run/secrets/cloudflare-token]
+    # QUIC connections repeatedly timed out on this production route. Use TCP.
+    command: [tunnel, --no-autoupdate, --metrics, "127.0.0.1:20241", --protocol, http2, run, --token-file, /run/secrets/cloudflare-token]
     volumes:
       - type: bind
         source: ${CLOUDFLARED_TOKEN_FILE:?Set the protected token file path}
