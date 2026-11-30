@@ -2,9 +2,9 @@
 
 namespace App\Jobs;
 
+use App\Services\OperationalHeartbeat;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
-use Illuminate\Support\Facades\DB;
 
 class RecordQueueHeartbeat implements ShouldQueue
 {
@@ -12,6 +12,6 @@ class RecordQueueHeartbeat implements ShouldQueue
 
     public function handle(): void
     {
-        DB::table('operational_heartbeats')->updateOrInsert(['component' => 'queue'], ['last_seen_at' => now()]);
+        app(OperationalHeartbeat::class)->record('queue');
     }
 }

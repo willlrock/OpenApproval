@@ -55,6 +55,21 @@ class ObservabilityServiceProvider extends ServiceProvider
                     'queue' => $event->job->getQueue(), 'attempt' => $event->job->attempts(),
                     'exception' => $event->exception,
                 ]);
+
+                // Local logs do not feed Sentry automatically. Emit a stable,
+                // data-free signal only after a delivery job exhausts retries.
+                if (config('sentry.dsn') && in_array($event->job->resolveName(), [
+                    \App\Jobs\DeliverRequestEffect::class,
+                    \App\Jobs\DeliverRequestCreationNotification::class,
+                    \App\Jobs\SendTelegramReply::class,
+                ], true)) {
+                    Context::add([
+                        'source' => 'queue', 'job_class' => $event->job->resolveName(),
+                        'job_id' => $event->job->getJobId(), 'queue' => $event->job->getQueue(),
+                        'queue_connection' => $event->connectionName, 'attempt' => $event->job->attempts(),
+                    ]);
+                    app(\Sentry\State\HubInterface::class)->captureMessage('queue.job_failed', \Sentry\Severity::error());
+                }
             }
         });
 

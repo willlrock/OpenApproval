@@ -6,24 +6,22 @@ import FilterBar from '@/components/FilterBar.vue';
 import type { FilterField } from '@/components/FilterBar.vue';
 import AppPage from '@/components/patterns/AppPage.vue';
 import ContentState from '@/components/patterns/ContentState.vue';
+import ListLoadError from '@/components/patterns/ListLoadError.vue';
+import ListPagination from '@/components/patterns/ListPagination.vue';
+import ListResultCount from '@/components/patterns/ListResultCount.vue';
+import ListTableHead from '@/components/patterns/ListTableHead.vue';
 import MoneyAmount from '@/components/patterns/MoneyAmount.vue';
 import PageHeader from '@/components/patterns/PageHeader.vue';
+import RequestListItem from '@/components/patterns/RequestListItem.vue';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { useListFeedback } from '@/composables/useListFeedback';
 import AppLayout from '@/layouts/AppLayout.vue';
 import { requestDetailHref } from '@/lib/request-detail';
-import type { BreadcrumbItem } from '@/types';
-
-interface PaginatedData<T> {
-    data: T[];
-    current_page: number;
-    last_page: number;
-    per_page: number;
-    total: number;
-    links: { url: string | null; label: string; active: boolean }[];
-}
+import { requestListBreadcrumbs } from '@/lib/requestLists';
+import { myApprovals as myApprovalsRoute } from '@/routes';
+import type { BreadcrumbItem, PaginatedData } from '@/types';
 
 interface ActiveItem {
     id: number;
@@ -40,6 +38,8 @@ interface ActiveItem {
 }
 
 interface HistoryItem {
+    decision_id: number;
+    version: number;
     id: number;
     type: string;
     name: string;
@@ -63,19 +63,21 @@ const props = defineProps<{
     activeCount: number;
 }>();
 
-const breadcrumbs: BreadcrumbItem[] = [
-    { title: 'Обзор', href: '/dashboard' },
-    { title: 'На согласование', href: '/dashboard/my-approvals' },
-];
+const breadcrumbs: BreadcrumbItem[] = requestListBreadcrumbs(
+    myApprovalsRoute().url,
+);
 
 const tab = ref(props.filters.tab ?? 'active');
 const search = ref(props.filters.search ?? '');
 
+const filtersBar = ref<InstanceType<typeof FilterBar> | null>(null);
+
 function applyFilters() {
+    filtersBar.value?.cancelPending();
     const params: Record<string, string> = {};
     if (search.value) params.search = search.value;
     if (tab.value !== 'active') params.tab = tab.value;
-    router.get('/dashboard/my-approvals', params, {
+    router.get(myApprovalsRoute().url, params, {
         preserveState: true,
         replace: true,
     });
@@ -87,10 +89,11 @@ function switchTab(newTab: string) {
 }
 
 function resetFilters() {
+    filtersBar.value?.cancelPending();
     search.value = '';
     tab.value = 'active';
     router.get(
-        '/dashboard/my-approvals',
+        myApprovalsRoute().url,
         {},
         { preserveState: true, replace: true },
     );
@@ -111,7 +114,7 @@ const filterValues = computed({
     },
 });
 const { loading: listLoading, error: listError } = useListFeedback(
-    '/dashboard/my-approvals',
+    myApprovalsRoute().url,
 );
 </script>
 
@@ -122,30 +125,15 @@ const { loading: listLoading, error: listError } = useListFeedback(
                 title="На согласование"
                 :description="`Требуют решения: ${activeCount}`"
                 ><template #meta
-                    ><ContentState
-                        v-if="listLoading"
-                        kind="loading"
-                        layout="inline"
-                        message="Обновление списка…"
-                    />
-                    <p v-else role="status">
-                        Найдено:
-                        {{ tab === 'active' ? active.total : history.total }}
-                    </p></template
-                ></PageHeader
-            ><ContentState
-                v-if="listError"
-                kind="error"
-                layout="notice"
-                :message="listError"
-                ><template #actions
-                    ><Button variant="outline" @click="applyFilters"
-                        >Повторить</Button
-                    ></template
-                ></ContentState
-            >
+                    ><ListResultCount
+                        :loading="listLoading"
+                        :total="
+                            tab === 'active' ? active.total : history.total
+                        " /></template></PageHeader
+            ><ListLoadError :message="listError" @retry="applyFilters" />
             <!-- Tabs + Search -->
             <FilterBar
+                ref="filtersBar"
                 v-model:values="filterValues"
                 :fields="filterFields"
                 @apply="applyFilters"
@@ -184,55 +172,30 @@ const { loading: listLoading, error: listError } = useListFeedback(
             >
 
             <!-- Active Tab -->
-            <Card v-if="tab === 'active'">
-                <div class="overflow-x-auto">
-                    <table class="w-full text-sm">
-                        <thead>
-                            <tr class="border-b border-border bg-muted/50">
-                                <th
-                                    class="px-4 py-3 text-left text-xs font-medium text-muted-foreground"
-                                >
-                                    ID
-                                </th>
-                                <th
-                                    class="px-4 py-3 text-left text-xs font-medium text-muted-foreground"
-                                >
-                                    Наименование
-                                </th>
-                                <th
-                                    class="px-4 py-3 text-left text-xs font-medium text-muted-foreground"
-                                >
-                                    Проект
-                                </th>
-                                <th
-                                    class="px-4 py-3 text-left text-xs font-medium text-muted-foreground"
-                                >
-                                    Заявитель
-                                </th>
-                                <th
-                                    class="px-4 py-3 text-left text-xs font-medium text-muted-foreground"
-                                >
-                                    Сумма
-                                </th>
-                                <th
-                                    class="px-4 py-3 text-left text-xs font-medium text-muted-foreground"
-                                >
-                                    Согласовано
-                                </th>
-                                <th
-                                    class="px-4 py-3 text-left text-xs font-medium text-muted-foreground"
-                                >
-                                    Дата
-                                </th>
-                            </tr>
-                        </thead>
+            <Card v-if="tab === 'active'" class="@container">
+                <div class="hidden overflow-x-auto @min-[64rem]:block">
+                    <table
+                        class="w-full text-sm"
+                        aria-label="Активные согласования"
+                    >
+                        <ListTableHead
+                            :columns="[
+                                'ID',
+                                'Наименование',
+                                'Проект',
+                                'Заявитель',
+                                'Сумма',
+                                'Согласовано',
+                                'Дата',
+                            ]"
+                        />
                         <tbody>
                             <tr
                                 v-for="req in active.data"
                                 :key="req.id"
                                 class="border-b border-border/50 transition-colors hover:bg-accent"
                             >
-                                <td class="px-4 py-3">
+                                <td class="px-3 py-3">
                                     <Link
                                         :href="
                                             requestDetailHref(
@@ -247,7 +210,7 @@ const { loading: listLoading, error: listError } = useListFeedback(
                                     </Link>
                                 </td>
                                 <td
-                                    class="max-w-80 min-w-52 px-4 py-3 text-foreground"
+                                    class="max-w-80 min-w-52 px-3 py-3 text-foreground"
                                 >
                                     <Link
                                         :href="
@@ -257,18 +220,30 @@ const { loading: listLoading, error: listError } = useListFeedback(
                                                 requestListPage.url,
                                             )
                                         "
-                                        class="font-medium break-words hover:underline"
+                                        class="font-medium [overflow-wrap:anywhere] hover:underline"
                                         >{{ req.name }}</Link
                                     >
                                 </td>
-                                <td class="px-4 py-3 text-muted-foreground">
-                                    {{ req.project ?? '—' }}
-                                </td>
-                                <td class="px-4 py-3 text-muted-foreground">
-                                    {{ req.applicant ?? '—' }}
+                                <td
+                                    class="max-w-56 min-w-36 px-3 py-3 text-muted-foreground"
+                                    :title="req.project ?? undefined"
+                                >
+                                    <span
+                                        class="line-clamp-2 [overflow-wrap:anywhere]"
+                                        >{{ req.project ?? '—' }}</span
+                                    >
                                 </td>
                                 <td
-                                    class="px-4 py-3 font-medium whitespace-nowrap text-foreground"
+                                    class="max-w-44 px-3 py-3 text-muted-foreground"
+                                    :title="req.applicant ?? undefined"
+                                >
+                                    <span
+                                        class="line-clamp-2 [overflow-wrap:anywhere]"
+                                        >{{ req.applicant ?? '—' }}</span
+                                    >
+                                </td>
+                                <td
+                                    class="px-3 py-3 font-medium whitespace-nowrap text-foreground"
                                 >
                                     <template v-if="req.total_price != null">
                                         <MoneyAmount
@@ -285,21 +260,54 @@ const { loading: listLoading, error: listError } = useListFeedback(
                                     </template>
                                 </td>
                                 <td
-                                    class="px-4 py-3 text-xs text-muted-foreground"
+                                    class="px-3 py-3 text-xs text-muted-foreground"
                                 >
                                     {{ req.approved_count }}/{{
                                         req.approvals_count
                                     }}
                                 </td>
                                 <td
-                                    class="px-4 py-3 text-xs whitespace-nowrap text-muted-foreground"
+                                    class="px-3 py-3 text-xs text-muted-foreground"
                                 >
                                     {{ req.created_at }}
                                 </td>
                             </tr>
                         </tbody>
                     </table>
-                    <ContentState v-if="!active.data.length">
+                </div>
+                <ul
+                    v-if="active.data.length"
+                    class="divide-y divide-border @min-[64rem]:hidden"
+                    aria-label="Активные согласования"
+                >
+                    <RequestListItem
+                        v-for="req in active.data"
+                        :key="req.id"
+                        :href="
+                            requestDetailHref(
+                                req.id,
+                                'approval',
+                                requestListPage.url,
+                            )
+                        "
+                        :id="req.id"
+                        :name="req.name"
+                        :status="req.status"
+                        :type="req.type"
+                        :project="req.project"
+                        :applicant="req.applicant"
+                        :amount="req.total_price"
+                        :currency="req.currency"
+                        :date="req.created_at"
+                        :note="
+                            req.approvals_count
+                                ? `Согласовано ${req.approved_count}/${req.approvals_count}`
+                                : null
+                        "
+                    />
+                </ul>
+                <div v-if="!active.data.length">
+                    <ContentState>
                         <p class="text-sm">
                             {{
                                 search
@@ -309,96 +317,40 @@ const { loading: listLoading, error: listError } = useListFeedback(
                         </p>
                     </ContentState>
                 </div>
-                <div
-                    v-if="active.last_page > 1"
-                    class="flex items-center justify-between border-t border-border px-4 py-3"
-                >
-                    <p class="text-sm text-muted-foreground">
-                        Всего: {{ active.total }} · Страница
-                        {{ active.current_page }} из {{ active.last_page }}
-                    </p>
-                    <div class="flex gap-1">
-                        <template
-                            v-for="link in active.links"
-                            :key="link.label"
-                        >
-                            <Link
-                                v-if="link.url"
-                                :href="link.url"
-                                :class="
-                                    link.active
-                                        ? 'bg-primary text-primary-foreground'
-                                        : 'text-muted-foreground hover:bg-accent'
-                                "
-                                class="rounded px-3 py-1.5 text-xs font-medium transition-colors"
-                                preserve-state
-                                ><span v-html="link.label"
-                            /></Link>
-                            <span
-                                v-else
-                                class="px-3 py-1.5 text-xs text-muted-foreground/50"
-                                v-html="link.label"
-                            />
-                        </template>
-                    </div>
-                </div>
+                <ListPagination
+                    :paginator="active"
+                    label="Страницы активных согласований"
+                    preserve-state
+                    class="border-t border-border px-4 py-3"
+                />
             </Card>
 
             <!-- History Tab -->
-            <Card v-if="tab === 'history'">
-                <div class="overflow-x-auto">
-                    <table class="w-full text-sm">
-                        <thead>
-                            <tr class="border-b border-border bg-muted/50">
-                                <th
-                                    class="px-4 py-3 text-left text-xs font-medium text-muted-foreground"
-                                >
-                                    ID
-                                </th>
-                                <th
-                                    class="px-4 py-3 text-left text-xs font-medium text-muted-foreground"
-                                >
-                                    Наименование
-                                </th>
-                                <th
-                                    class="px-4 py-3 text-left text-xs font-medium text-muted-foreground"
-                                >
-                                    Проект
-                                </th>
-                                <th
-                                    class="px-4 py-3 text-left text-xs font-medium text-muted-foreground"
-                                >
-                                    Заявитель
-                                </th>
-                                <th
-                                    class="px-4 py-3 text-left text-xs font-medium text-muted-foreground"
-                                >
-                                    Сумма
-                                </th>
-                                <th
-                                    class="px-4 py-3 text-left text-xs font-medium text-muted-foreground"
-                                >
-                                    Решение
-                                </th>
-                                <th
-                                    class="px-4 py-3 text-left text-xs font-medium text-muted-foreground"
-                                >
-                                    Уровень
-                                </th>
-                                <th
-                                    class="px-4 py-3 text-left text-xs font-medium text-muted-foreground"
-                                >
-                                    Дата
-                                </th>
-                            </tr>
-                        </thead>
+            <Card v-if="tab === 'history'" class="@container">
+                <div class="hidden overflow-x-auto @min-[64rem]:block">
+                    <table
+                        class="w-full text-sm"
+                        aria-label="История согласований"
+                    >
+                        <ListTableHead
+                            :columns="[
+                                'ID',
+                                'Наименование',
+                                'Проект',
+                                'Заявитель',
+                                'Сумма',
+                                'Решение',
+                                'Уровень',
+                                'Дата',
+                            ]"
+                        />
                         <tbody>
                             <tr
                                 v-for="item in history.data"
-                                :key="`${item.id}-${item.level}`"
+                                :key="item.decision_id"
                                 class="border-b border-border/50 transition-colors hover:bg-accent"
                             >
-                                <td class="px-4 py-3">
+                                <td class="px-3 py-3">
                                     <Link
                                         v-if="item.id"
                                         :href="
@@ -414,7 +366,7 @@ const { loading: listLoading, error: listError } = useListFeedback(
                                     </Link>
                                 </td>
                                 <td
-                                    class="max-w-80 min-w-52 px-4 py-3 text-foreground"
+                                    class="max-w-80 min-w-52 px-3 py-3 text-foreground"
                                 >
                                     <Link
                                         v-if="item.id"
@@ -425,19 +377,31 @@ const { loading: listLoading, error: listError } = useListFeedback(
                                                 requestListPage.url,
                                             )
                                         "
-                                        class="font-medium break-words hover:underline"
+                                        class="font-medium [overflow-wrap:anywhere] hover:underline"
                                         >{{ item.name ?? '—' }}</Link
                                     >
                                     <span v-else>{{ item.name ?? '—' }}</span>
                                 </td>
-                                <td class="px-4 py-3 text-muted-foreground">
-                                    {{ item.project ?? '—' }}
-                                </td>
-                                <td class="px-4 py-3 text-muted-foreground">
-                                    {{ item.applicant ?? '—' }}
+                                <td
+                                    class="max-w-56 min-w-36 px-3 py-3 text-muted-foreground"
+                                    :title="item.project ?? undefined"
+                                >
+                                    <span
+                                        class="line-clamp-2 [overflow-wrap:anywhere]"
+                                        >{{ item.project ?? '—' }}</span
+                                    >
                                 </td>
                                 <td
-                                    class="px-4 py-3 font-medium whitespace-nowrap text-foreground"
+                                    class="max-w-44 px-3 py-3 text-muted-foreground"
+                                    :title="item.applicant ?? undefined"
+                                >
+                                    <span
+                                        class="line-clamp-2 [overflow-wrap:anywhere]"
+                                        >{{ item.applicant ?? '—' }}</span
+                                    >
+                                </td>
+                                <td
+                                    class="px-3 py-3 font-medium whitespace-nowrap text-foreground"
                                 >
                                     <template v-if="item.total_price != null">
                                         <MoneyAmount
@@ -453,7 +417,7 @@ const { loading: listLoading, error: listError } = useListFeedback(
                                         >
                                     </template>
                                 </td>
-                                <td class="px-4 py-3">
+                                <td class="px-3 py-3">
                                     <span
                                         v-if="
                                             item.approval_status === 'approved'
@@ -472,61 +436,92 @@ const { loading: listLoading, error: listError } = useListFeedback(
                                     </span>
                                     <p
                                         v-if="item.approval_comment"
-                                        class="mt-1 text-xs text-muted-foreground italic"
+                                        class="mt-1 text-xs [overflow-wrap:anywhere] text-muted-foreground italic"
                                     >
                                         {{ item.approval_comment }}
                                     </p>
                                 </td>
                                 <td
-                                    class="px-4 py-3 text-center text-xs text-muted-foreground"
+                                    class="px-3 py-3 text-center text-xs text-muted-foreground"
                                 >
                                     {{ item.level }}
+                                    <span class="mt-1 block"
+                                        >Версия {{ item.version }}</span
+                                    >
                                 </td>
                                 <td
-                                    class="px-4 py-3 text-xs whitespace-nowrap text-muted-foreground"
+                                    class="px-3 py-3 text-xs text-muted-foreground"
                                 >
                                     {{ item.approval_date ?? '—' }}
                                 </td>
                             </tr>
                         </tbody>
                     </table>
-                    <ContentState v-if="!history.data.length">
+                </div>
+                <ul
+                    v-if="history.data.length"
+                    class="divide-y divide-border @min-[64rem]:hidden"
+                    aria-label="История согласований"
+                >
+                    <RequestListItem
+                        v-for="item in history.data"
+                        :key="item.decision_id"
+                        :href="
+                            item.id
+                                ? requestDetailHref(
+                                      item.id,
+                                      'approval',
+                                      requestListPage.url,
+                                  )
+                                : requestListPage.url
+                        "
+                        :id="item.id"
+                        :name="item.name ?? '—'"
+                        :status="item.status"
+                        :type="item.type"
+                        :project="item.project"
+                        :applicant="item.applicant"
+                        :amount="item.total_price"
+                        :currency="item.currency"
+                        :date="item.approval_date"
+                        :note="
+                            [
+                                `Уровень ${item.level} · версия ${item.version}`,
+                                item.approval_comment,
+                            ]
+                                .filter(Boolean)
+                                .join(' · ')
+                        "
+                    >
+                        <template #badge>
+                            <span
+                                v-if="item.approval_status === 'approved'"
+                                class="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-xs font-medium whitespace-nowrap text-emerald-700 dark:bg-emerald-950 dark:text-emerald-400"
+                            >
+                                <CheckCircle class="h-3 w-3" />
+                                Одобрено
+                            </span>
+                            <span
+                                v-else
+                                class="inline-flex shrink-0 items-center gap-1 rounded-full bg-red-50 px-2 py-0.5 text-xs font-medium whitespace-nowrap text-red-700 dark:bg-red-950 dark:text-red-400"
+                            >
+                                <XCircle class="h-3 w-3" />
+                                Отклонено
+                            </span>
+                        </template>
+                    </RequestListItem>
+                </ul>
+                <div v-if="!history.data.length">
+                    <ContentState>
                         <p class="text-sm">История согласований пуста</p>
                     </ContentState>
                 </div>
-                <div
-                    v-if="history.last_page > 1"
-                    class="flex items-center justify-between border-t border-border px-4 py-3"
-                >
-                    <p class="text-sm text-muted-foreground">
-                        Всего: {{ history.total }} · Страница
-                        {{ history.current_page }} из {{ history.last_page }}
-                    </p>
-                    <div class="flex gap-1">
-                        <template
-                            v-for="link in history.links"
-                            :key="link.label"
-                        >
-                            <Link
-                                v-if="link.url"
-                                :href="link.url"
-                                :class="
-                                    link.active
-                                        ? 'bg-primary text-primary-foreground'
-                                        : 'text-muted-foreground hover:bg-accent'
-                                "
-                                class="rounded px-3 py-1.5 text-xs font-medium transition-colors"
-                                preserve-state
-                                ><span v-html="link.label"
-                            /></Link>
-                            <span
-                                v-else
-                                class="px-3 py-1.5 text-xs text-muted-foreground/50"
-                                v-html="link.label"
-                            />
-                        </template>
-                    </div>
-                </div>
+                <ListPagination
+                    :paginator="history"
+                    label="Страницы истории согласований"
+                    preserve-state
+                    class="border-t border-border px-4 py-3"
+                />
             </Card>
         </AppPage>
     </AppLayout>

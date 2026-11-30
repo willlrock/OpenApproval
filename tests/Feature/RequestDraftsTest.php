@@ -62,6 +62,68 @@ test('partial invalid inputs are saved as a draft and errors do not destroy it',
     expect($draft->fresh()->payload['items'][0]['name'])->toBe('Не закончено')->and(ApprovalRequest::count())->toBe(0);
 });
 
+test('new drafts open with the only accessible active project selected', function (string $type) {
+    makeProject('Unassigned active project');
+    $inactive = makeProject('Assigned inactive project');
+    $inactive->update(['is_active' => false]);
+    $this->author->projects()->attach($inactive);
+
+    $this->post(route('request-drafts.store'), ['type' => $type])->assertRedirect();
+    $draft = RequestDraft::sole();
+
+    $this->get(route('request-drafts.edit', $draft->id))->assertOk()->assertInertia(fn ($page) => $page
+        ->component('RequestDrafts/Edit')
+        ->has('projects', 1)
+        ->where('draft.payload.project_id', $this->project->id));
+    expect($draft->payload['project_id'])->toBe($this->project->id);
+})->with(['approval', 'supply']);
+
+test('new drafts leave the project blank when several projects are accessible', function () {
+    $this->author->projects()->attach(makeProject('Second active project'));
+
+    $this->post(route('request-drafts.store'))->assertRedirect();
+
+    expect(RequestDraft::sole()->payload['project_id'])->toBe('');
+});
+
+test('new drafts leave the project blank when there is no accessible project', function () {
+    $this->author->projects()->detach();
+
+    $this->post(route('request-drafts.store'))->assertRedirect();
+
+    expect(RequestDraft::sole()->payload['project_id'])->toBe('');
+});
+
+test('drafts with an incomplete supplier selection can be reopened without changing their payload', function (mixed $supplierId) {
+    $payload = webPayload(['supplier_id' => $supplierId]);
+    $draft = webDraft($payload);
+
+    $this->get(route('request-drafts.edit', $draft->id))->assertOk()->assertInertia(fn ($page) => $page
+        ->component('RequestDrafts/Edit')->has('suppliers', 0));
+
+    expect($draft->fresh()->payload)->toBe($payload);
+})->with([
+    'empty' => [''],
+    'null' => [null],
+    'zero' => [0],
+    'negative' => [-1],
+    'text' => ['unfinished'],
+    'decimal' => ['1.5'],
+    'overflow' => ['999999999999999999999999'],
+    'array' => [['id' => 1]],
+    'boolean' => [true],
+]);
+
+test('reopened drafts include only their selected active supplier', function (bool $active, bool $stringId) {
+    $supplier = \App\Models\Supplier::create(['name' => 'Selected supplier', 'is_active' => $active]);
+    \App\Models\Supplier::create(['name' => 'Other supplier', 'is_active' => true]);
+    $draft = webDraft(webPayload(['supplier_id' => $stringId ? (string) $supplier->id : $supplier->id]));
+
+    $this->get(route('request-drafts.edit', $draft->id))->assertOk()->assertInertia(fn ($page) => $page
+        ->has('suppliers', $active ? 1 : 0)
+        ->when($active, fn ($page) => $page->where('suppliers.0.id', $supplier->id)));
+})->with([true, false])->with([true, false]);
+
 test('stale saves and stale submissions cannot overwrite a newer draft', function () {
     $draft = webDraft();
     $this->putJson(route('request-drafts.update', $draft->id), ['version' => 1, 'payload' => webPayload(['supplier_name' => 'New'])])->assertOk();
@@ -92,6 +154,16 @@ test('submission is idempotent and calculates totals on the server', function ()
         ->and($request->tranches->first()->due_date->toDateString())->toBe(today()->addDays(3)->toDateString());
     $this->putJson(route('request-drafts.update', $draft->id), ['version' => 2, 'payload' => webPayload()])->assertConflict();
     $this->get($first->json('url'))->assertOk();
+});
+
+test('replaying a submitted draft after its request is archived returns a conflict', function () {
+    $draft = webDraft();
+    $url = route('request-drafts.submit', $draft->id);
+    $this->postJson($url, ['version' => 1])->assertOk();
+    ApprovalRequest::sole()->delete();
+
+    $this->postJson($url, ['version' => 1])->assertConflict()->assertJsonMissingPath('url');
+    expect(ApprovalRequest::withTrashed()->count())->toBe(1);
 });
 
 test('an omitted expense deadline defaults to the submission date in Tashkent', function (array $deadline) {
@@ -151,7 +223,8 @@ test('formatted prices do not bypass numeric limits or decimal precision', funct
 
 test('old submission links redirect to the shared card and retain owner checks', function () {
     $request = app(ApprovalRequestCreation::class)->create($this->author, webPayload());
-    $this->get(route('request-submissions.show', $request->id))->assertRedirect(route('requests.detail', $request->id));
+    $this->get(route('request-submissions.show', $request->id))->assertRedirect(route('requests.detail', ['id' => $request->id, 'back' => '/request-drafts']));
+    $this->get(route('requests.detail', ['id' => $request->id, 'back' => '/request-drafts']))->assertInertia(fn ($page) => $page->where('back_url', '/request-drafts'));
     $this->get(route('requests.detail', $request->id))->assertOk()->assertInertia(fn ($page) => $page
         ->component('Dashboard/RequestDetail')->where('request.can_copy', true)->where('request.can_revise', false)
         ->has('request.tranches', 1)->where('request.tranches.0.status', 'pending'));
@@ -321,6 +394,21 @@ test('first approver sees every item and successful pages are not resent after a
         ->and(DB::table('request_creation_notifications')->value('delivered_at'))->not->toBeNull();
 });
 
+test('resubmission cannot exceed the combined active attachment limit', function () {
+    $creation = app(ApprovalRequestCreation::class);
+    $input = webPayload();
+    $request = $creation->create($this->author, $input, notify: false);
+    $request->update(['status' => 'revision_requested']);
+    $limit = \App\Models\RequestAttachment::MAX_FILES;
+    for ($index = 0; $index < $limit; $index++) {
+        $request->attachments()->create(['original_name' => "File {$index}.pdf", 'file_type' => 'pdf', 'file_path' => "drafts/{$index}.pdf"]);
+    }
+
+    expect(fn () => $creation->create($this->author, $input, [['file_size' => 100]], $request->id, $request->revision))
+        ->toThrow(\Illuminate\Validation\ValidationException::class, 'Не больше');
+    expect($request->fresh()->revision)->toBe($request->revision)->and($request->attachments()->count())->toBe($limit);
+});
+
 test('missing attachment remains pending until its file is available', function () {
     $request = app(ApprovalRequestCreation::class)->create($this->author, webPayload());
     $attachment = $request->attachments()->create(['file_type' => 'pdf', 'file_path' => 'attachments/recovered.pdf']);
@@ -379,6 +467,42 @@ test('PDF analysis uses the existing parser and does not silently change the dra
     expect($draft->fresh()->payload['supplier_name'])->toBe('Поставщик');
 });
 
+test('draft analysis uses a temporary copy of an attached Telegram PDF and cleans it up', function (bool $parserFails) {
+    $draft = webDraft();
+    $file = $draft->files()->create(['name' => 'invoice.pdf', 'path' => '', 'file_type' => 'pdf', 'telegram_file_id' => 'fixture-pdf']);
+    $temporary = tempnam(sys_get_temp_dir(), 'teg-draft-pdf-');
+    try {
+        $this->mock(\App\Services\TelegramFileCache::class)->shouldReceive('temporaryCopy')
+            ->once()->with('fixture-pdf')->andReturn($temporary);
+        $parsed = new \App\Services\PdfImport\ParsedPaymentRequest('Invoice', '12', null, 100, 30, 'USD', 30, [], [], [], []);
+        $this->mock(\App\Services\PdfImport\PaymentRequestPdfImportService::class)->shouldReceive('analyze')
+            ->once()->with($temporary, Mockery::any())->andReturnUsing(function () use ($parserFails, $parsed) {
+                if ($parserFails) {
+                    throw new RuntimeException('Parser unavailable');
+                }
+
+                return ['parsed' => $parsed, 'match' => []];
+            });
+        $response = $this->postJson(route('request-drafts.analyze', [$draft->id, $file->id]));
+        $response->assertStatus($parserFails ? 422 : 200);
+        expect(is_file($temporary))->toBeFalse();
+    } finally {
+        if (is_file($temporary)) {
+            unlink($temporary);
+        }
+    }
+})->with([true, false]);
+
+test('draft analysis reports a missing local PDF without changing the draft', function () {
+    $draft = webDraft();
+    $version = $draft->refresh()->version;
+    $file = $draft->files()->create(['name' => 'invoice.pdf', 'path' => 'drafts/missing.pdf', 'file_type' => 'pdf']);
+    $this->mock(\App\Services\PdfImport\PaymentRequestPdfImportService::class)->shouldNotReceive('analyze');
+
+    $this->postJson(route('request-drafts.analyze', [$draft->id, $file->id]))->assertUnprocessable();
+    expect($draft->fresh()->version)->toBe($version)->and($file->fresh()->path)->toBe('drafts/missing.pdf');
+});
+
 test('Telegram expense adapter preserves timestamp inputs and uses the same creation workflow', function () {
     $conversation = new class extends \App\Telegram\Conversations\CreateApprovalRequest
     {
@@ -393,6 +517,7 @@ test('Telegram expense adapter preserves timestamp inputs and uses the same crea
     $callback = new \SergiX44\Nutgram\Telegram\Types\Inline\CallbackQuery;
     $callback->data = 'confirm:yes';
     $bot->shouldReceive('userId')->andReturn($this->author->telegram_id);
+    $bot->shouldReceive('chatId')->andReturn($this->author->telegram_id);
     $bot->shouldReceive('isCallbackQuery')->andReturn(true);
     $bot->shouldReceive('callbackQuery')->andReturn($callback);
     $bot->shouldReceive('answerCallbackQuery')->andReturnNull();
@@ -429,10 +554,12 @@ test('Telegram supply adapter creates the same automatic route', function () {
     };
     $bot = app(\SergiX44\Nutgram\Nutgram::class);
     $bot->shouldReceive('userId')->andReturn($this->author->telegram_id);
+    $bot->shouldReceive('chatId')->andReturn($this->author->telegram_id);
     $conversation->projectId = $this->project->id;
     $conversation->deadlineDate = today()->addDay()->format('Y-m-d H:i:s');
     $conversation->items = [['name' => 'Supply item', 'description' => '', 'quantity' => 1.5]];
     $conversation->attachmentFileIds = [['file_id' => 'supply-quote', 'file_type' => 'pdf', 'original_name' => 'Предложение поставщика.pdf', 'file_size' => 4096]];
+    $bot->shouldReceive('callbackQuery')->andReturnNull();
     $conversation->saveForTest($bot);
     $request = ApprovalRequest::first();
     expect($request)->not->toBeNull()->and($request->approvals->sortBy('level')->pluck('approver_id')->all())->toBe([$this->approver->id, $director->id]);
@@ -470,6 +597,7 @@ test('web-only project participants can complete the supply route without Telegr
 test('Telegram reports excessive decimal places before the final submission step', function () {
     $bot = app(\SergiX44\Nutgram\Nutgram::class);
     $bot->shouldReceive('userId')->andReturn($this->author->telegram_id);
+    $bot->shouldReceive('chatId')->andReturn($this->author->telegram_id);
     $message = new \SergiX44\Nutgram\Telegram\Types\Message\Message;
     $message->text = '1.2345';
     $bot->shouldReceive('message')->andReturn($message);

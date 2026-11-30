@@ -17,7 +17,7 @@ class CheckApprovalDashboardAccess
     {
         $user = $request->user();
 
-        if (!$user || !$user->canViewApprovalDashboard()) {
+        if (! $user || ! $user->canViewApprovalDashboard()) {
             abort(403, 'У вас нет доступа к этому разделу.');
         }
 

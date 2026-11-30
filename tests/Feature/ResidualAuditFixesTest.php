@@ -36,10 +36,24 @@ test('registration rejection cannot disable an approved employee or replay a pro
     $this->actingAs($actor)->post(route('registrations.reject', $employee))->assertSessionHasErrors('error');
     expect($employee->fresh()->isApproved())->toBeTrue();
     $pending = User::factory()->role('requester')->create(['account_status' => 'pending', 'telegram_id' => 991125]);
-    $this->post(route('registrations.reject', $pending))->assertSessionHasNoErrors();
+    $this->post(route('registrations.reject', $pending))->assertSessionHasErrors('reason');
+    $this->post(route('registrations.reject', $pending), ['reason' => 'unknown'])->assertSessionHasErrors('reason');
+    $this->post(route('registrations.reject', $pending), ['reason' => 'signature'])->assertSessionHasNoErrors();
     expect($pending->fresh()->account_status)->toBe('rejected');
     $this->post(route('registrations.reject', $pending))->assertSessionHasErrors('error');
-    expect($this->botSpy->messagesTo($pending->telegram_id))->toHaveCount(1);
+    $messages = $this->botSpy->messagesTo($pending->telegram_id);
+    expect($messages)->toHaveCount(1)
+        ->and($messages[0]['text'])->toContain(__('bot.reg_reason_signature', [], 'ru'));
+});
+
+test('a rejection reason is saved even when the applicant has no Telegram chat', function () {
+    $actor = User::factory()->role('admin')->create();
+    $pending = User::factory()->role('requester')->create(['account_status' => 'pending', 'telegram_id' => null]);
+
+    $this->actingAs($actor)->post(route('registrations.reject', $pending), ['reason' => 'name'])->assertSessionHasNoErrors();
+
+    expect($pending->fresh()->registration_rejection_reason)->toBe('name')
+        ->and($this->botSpy->messages)->toBeEmpty();
 });
 
 test('profile cannot claim another accounts phone through formatting', function (string $variant) {

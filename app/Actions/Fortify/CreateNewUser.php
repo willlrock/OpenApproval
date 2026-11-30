@@ -26,6 +26,8 @@ class CreateNewUser implements CreatesNewUsers
 
         return User::create([
             'full_name' => $input['full_name'],
+            'role_id' => \App\Models\Role::firstOrCreate(['name' => 'requester'])->id,
+            'account_status' => 'pending',
             'phone' => $input['phone'],
             'password' => $input['password'],
         ]);

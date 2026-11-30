@@ -4,16 +4,21 @@ set -euo pipefail
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 bash "$REPO/tests/Deployment/github-deploy-test.sh"
 TEST_ROOT=$(mktemp -d)
-export REPO TEST_ROOT APP_USER="$(id -un)" REAL_USER="$(id -un)"
-export REAL_INSTALL="$(command -v install)"
+APP_USER=$(id -un)
+REAL_USER=$APP_USER
+export REPO TEST_ROOT APP_USER REAL_USER
+REAL_INSTALL=$(command -v install)
+export REAL_INSTALL
 export DEPLOY_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+# The exit trap initializes result before using it.
+# shellcheck disable=SC2154
 trap 'result=$?; if [ "$result" -ne 0 ] && [ -f "${CASE_DIR:-}/result" ]; then cat "$CASE_DIR/result"; fi; rm -rf -- "$TEST_ROOT"' EXIT
 mkdir -p "$TEST_ROOT/bin" "$TEST_ROOT/candidate/scripts" "$TEST_ROOT/candidate/ops" "$TEST_ROOT/legacy/public" "$TEST_ROOT/legacy/bootstrap"
 printf candidate-artisan > "$TEST_ROOT/candidate/artisan"
 printf legacy-artisan > "$TEST_ROOT/legacy/artisan"
 printf legacy-bootstrap > "$TEST_ROOT/legacy/bootstrap/app.php"
 printf legacy-index > "$TEST_ROOT/legacy/public/index.php"
-for file in atomic-link.py release-health.php check-release-nginx.py backup.sh online-backup.py operations-common.sh install-production-services.sh production-backup.sh; do
+for file in atomic-link.py release-health.php check-release-nginx.py backup.sh online-backup.py backup-settings.py operations-common.sh install-production-services.sh production-backup.sh; do
     cp "$REPO/scripts/$file" "$TEST_ROOT/candidate/scripts/$file"
 done
 cp "$REPO/ops/teg-approval-backup."{service,timer} "$TEST_ROOT/candidate/ops/"
@@ -97,7 +102,8 @@ for command in git php composer npm supervisorctl systemctl flock runuser id psq
     cp "$TEST_ROOT/bin/stub" "$TEST_ROOT/bin/$command"
     chmod +x "$TEST_ROOT/bin/$command"
 done
-export PATH="$TEST_ROOT/bin:$(dirname "$BASH"):$PATH"
+PATH="$TEST_ROOT/bin:$(dirname "$BASH"):$PATH"
+export PATH
 reset_case() {
     CASE_DIR=$(mktemp -d "$TEST_ROOT/case-XXXXXXXX")
     export CASE_DIR APP_DIR="$CASE_DIR/app" SYSTEMD_ROOT="$CASE_DIR/systemd" OPS_CONFIG="$CASE_DIR/ops.env"

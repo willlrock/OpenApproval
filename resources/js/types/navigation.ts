@@ -11,4 +11,7 @@ export type NavItem = {
     href: NonNullable<InertiaLinkProps['href']>;
     icon?: LucideIcon;
     isActive?: boolean;
+    count?: number;
 };
+
+export type NavigationCounts = { approvals: number; registrations: number };

@@ -30,6 +30,16 @@ test('read access preserves payment details without granting payment or supply a
     expect($this->pending->fresh()->status)->toBe('pending');
 })->with(['requester', 'supplier']);
 
+test('supply directors can list and read requests from projects they have not been assigned', function () {
+    $supplier = makeUserWithRole('supplier');
+    $supplier->projects()->attach(makeProject('Assigned project'));
+
+    $this->actingAs($supplier)->get(route('requests'))->assertOk()
+        ->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('requests.data.0.id', $this->request->id));
+    $this->get(route('requests.detail', $this->request))->assertOk();
+});
+
 test('payment buttons respect project payment method and paid tranche restrictions', function (string $role, string $method, bool $assigned, bool $allowed) {
     $actor = makeUserWithRole($role);
     if ($assigned) {
@@ -75,7 +85,7 @@ test('authorized payment action from the unified card updates the correct tranch
     $actor = makeUserWithRole('treasurer');
     $actor->projects()->attach($this->project);
     $url = route('requests.detail', ['id' => $this->request->id, 'section' => 'payments']);
-    $this->actingAs($actor)->from($url)->put(route('finance.tranches.update', [$this->request, $this->pending]), ['status' => 'paid'])
+    $this->actingAs($actor)->from($url)->put(route('finance.tranches.update', [$this->request, $this->pending]), ['status' => 'paid', 'state_token' => $this->pending->stateToken()])
         ->assertRedirect($url)->assertSessionHasNoErrors();
     expect($this->request->fresh()->status)->toBe('paid')->and($this->pending->fresh()->paid_at)->not->toBeNull();
     $this->get($url)->assertInertia(fn (AssertableInertia $page) => $page->where('request.tranches.0.can_manage', false)

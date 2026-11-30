@@ -30,6 +30,9 @@ return new class extends Migration
 
     public function down(): void
     {
+        if (DB::table('approval_requests')->whereNotIn('type', ['supply', 'approval'])->exists()) {
+            throw new RuntimeException('The legacy request schema cannot store management documents. Preserve the data and recover forward.');
+        }
         Schema::table('approval_requests', function (Blueprint $table) {
             $table->dropColumn([
                 'document_kind',

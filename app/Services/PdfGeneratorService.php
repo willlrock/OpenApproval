@@ -4,10 +4,6 @@ namespace App\Services;
 
 use App\Models\ApprovalRequest;
 use Barryvdh\DomPDF\Facade\Pdf;
-use BaconQrCode\Renderer\Image\SvgImageBackEnd;
-use BaconQrCode\Renderer\ImageRenderer;
-use BaconQrCode\Renderer\RendererStyle\RendererStyle;
-use BaconQrCode\Writer;
 use Illuminate\Support\Facades\Storage;
 
 class PdfGeneratorService
@@ -21,30 +17,30 @@ class PdfGeneratorService
 
     protected function generateFromBlade(ApprovalRequest $request): string
     {
-        $qrData     = $this->generateQrCode($request);
+        $publications = app(DocumentPublication::class);
+        $publication = $publications->prepare($request);
+        $qrData = $this->generateQrCode($request, $publication->code);
         $signatures = $this->collectSignatures($request);
 
         $pdf = Pdf::loadView('pdf.request', compact('request', 'qrData', 'signatures'));
 
-        $filename = "protocols/req_{$request->id}_" . \Illuminate\Support\Str::uuid() . ".pdf";
+        $filename = "protocols/req_{$request->id}_".\Illuminate\Support\Str::uuid().'.pdf';
         if (! Storage::disk('local')->put($filename, $pdf->output())) {
             throw new \RuntimeException('Не удалось сохранить протокол.');
         }
 
+        \App\Support\TransactionalPrivateFile::deleteOnRollback($filename);
+        $publications->publish($publication, $filename);
         $request->update(['pdf_url' => $filename]);
 
         return $filename;
     }
 
-    protected function generateQrCode(ApprovalRequest $request): string
+    protected function generateQrCode(ApprovalRequest $request, ?string $code = null): string
     {
-        $verificationUrl = url("/verify/{$request->id}/" . sha1($request->id . $request->created_at . config('app.key')));
+        $publications = app(DocumentPublication::class);
 
-        $renderer = new ImageRenderer(new RendererStyle(200), new SvgImageBackEnd());
-        $writer   = new Writer($renderer);
-        $svg      = $writer->writeString($verificationUrl);
-
-        return 'data:image/svg+xml;base64,' . base64_encode($svg);
+        return $publications->qrDataUri($request, $code ?? $publications->prepare($request)->code);
     }
 
     protected function collectSignatures(ApprovalRequest $request): array

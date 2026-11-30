@@ -7,6 +7,7 @@ use App\Models\RequestDraft;
 use App\Services\ApprovalRequestCreation;
 use App\Services\ManagementDocumentCreation;
 use App\Services\ManagementDocumentService;
+use App\Services\RequestDraftLimits;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
@@ -17,7 +18,7 @@ class ManagementDraftController extends Controller
 {
     public function store(Request $http)
     {
-        $draft = RequestDraft::create(['id' => (string) Str::uuid(), 'user_id' => $http->user()->id, 'payload' => ['type' => 'management_document', 'title' => '', 'project_id' => '', 'document_kind' => 'order', 'effective_date_mode' => 'approval_date', 'effective_date' => '', 'approvers' => [], 'source_file_id' => '']]);
+        $draft = app(RequestDraftLimits::class)->create(['id' => (string) Str::uuid(), 'user_id' => $http->user()->id, 'payload' => ['type' => 'management_document', 'title' => '', 'project_id' => '', 'document_kind' => 'order', 'effective_date_mode' => 'approval_date', 'effective_date' => '', 'approvers' => [], 'source_file_id' => '']]);
 
         return to_route('request-drafts.edit', $draft->id);
     }
@@ -46,11 +47,21 @@ class ManagementDraftController extends Controller
             $service = app(ManagementDocumentService::class);
             try {
                 $path = $service->createPreview($data['source_path'], $service->previewSystemValues($data['document_kind'], $data['title'], \App\Models\Project::findOrFail($data['project_id'])->name, $data['effective_date_mode'], $data['effective_date'] ? \Carbon\Carbon::parse($data['effective_date']) : null));
+            } catch (\App\Exceptions\InvalidManagementTemplate $e) {
+                // The author can fix this in the file — same distinction as in the bot.
+                throw \Illuminate\Validation\ValidationException::withMessages(['preview' => 'В документе остались незаполненные синие поля либо это не выданный шаблон. Заполните каждое поле (если раздел не нужен — напишите «Нет») и загрузите файл снова. Черновик сохранён.']);
             } catch (\Throwable $e) {
                 \Illuminate\Support\Facades\Log::warning('Web document preview failed', ['draft_id' => $id, 'error' => $e->getMessage()]);
                 throw \Illuminate\Validation\ValidationException::withMessages(['preview' => 'Не удалось преобразовать DOCX. Проверьте файл; если ошибка повторится, администратору нужно проверить конвертер документов. Черновик сохранён.']);
             }
+            $previous = $d->management_preview_path;
+            if ($previous !== $path) {
+                \App\Support\TransactionalPrivateFile::deleteOnRollback($path);
+            }
             $d->update(['management_preview_path' => $path, 'preview_version' => $d->version]);
+            if ($previous && $previous !== $path) {
+                app(\App\Services\DraftFileCleanup::class)->afterCommit([$previous]);
+            }
 
             return response()->json(['url' => route('management-drafts.preview-file', $id)]);
         });
@@ -73,10 +84,8 @@ class ManagementDraftController extends Controller
 
     public function document(Request $http, int $id)
     {
-        $r = ApprovalRequest::where('applicant_id', $http->user()->id)->where('type', 'management_document')->findOrFail($id);
-        $path = $r->pdf_url ?: $r->preview_pdf_path;
-        abort_unless($path && Storage::disk('local')->exists($path), 404);
+        $document = ApprovalRequest::where('applicant_id', $http->user()->id)->where('type', 'management_document')->findOrFail($id);
 
-        return Storage::disk('local')->download($path);
+        return app(ManagementDocumentService::class)->downloadResponse($document, 'latest');
     }
 }

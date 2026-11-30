@@ -30,7 +30,7 @@ class RequestFilesController extends Controller
     {
         $request = $access->scope(ApprovalRequest::query(), $httpRequest->user())->findOrFail($id);
         $tranche = $request->tranches()->findOrFail($trancheId);
-        abort_unless($tranche->payment_proof, 404);
+        abort_unless((bool) $tranche->payment_proof, 404);
         $local = str_starts_with($tranche->payment_proof, 'payment_proofs/');
         abort_unless($local || $tranche->payment_proof_telegram_id, 404);
 

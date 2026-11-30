@@ -1,5 +1,17 @@
 {
     "2026_10_14_000001_add_approval_route_recovery": "67900f9d654c7ccd7cece7ac00a98ca70fb5ac83e096ab75eab840a2fd0f04e7",
     "2026_10_15_000001_version_request_creation_notifications": "399310ebf302481dffd98b46ccf437a60d1e082ee9b5f12191baf32b2a6ac89b",
-    "2026_10_20_000001_expand_tranche_text_fields": "2a9bbb230ac16879897d0b92193518e8d704535da75683837cf9e9ed1a3dc7a4"
+    "2026_10_20_000001_expand_tranche_text_fields": "2a9bbb230ac16879897d0b92193518e8d704535da75683837cf9e9ed1a3dc7a4",
+    "2026_10_29_000001_index_request_tranches_parent": "1cf6e1f4f1c2cf2a1a802b92a7600f6e2cf3b03d6f50d44cd37e40a9ef5f5a4a",
+    "2026_11_09_000001_defer_rejected_telegram_deliveries": "bd564346f19a6ba94ff60b6e8e51a260faafba1df45b05ea26b9435b9a95891f",
+    "2026_11_10_000001_add_registration_review_to_users": "5c8f887eaebeb00904262bff73ccdd052e31b6ac9d7b4ca2633599ff85fe053e",
+    "2026_11_16_000001_create_request_audit_events_table": "9774269cb1e83124897adc77447c60212205e2c6aa6d00de9f2569253a9313a9",
+    "2026_11_16_000002_guard_request_data_invariants": "687de0324fa3d4a3fea2ebae85506e6886a252c45520ca4dc4dbdca1aa2ffda0",
+    "2026_11_16_000003_validate_request_data_invariants": "e435768b1804d808cde2ce248821c6dea13f63c4fce5955756f8cb60f1f7ec99",
+    "2026_11_16_000004_create_access_audit_events_table": "dbeb2f59af071d12d0a53ff7b7beefb6199351ecfbe183cc9703304461bf12cb",
+    "2026_11_16_000005_create_document_publications_table": "60b453703c2c100141ae35c83d8b045706f37b7d5100cdff006fe4bba7128eec",
+    "2026_11_16_000006_track_draft_expiration_warnings": "2327c14dad6baaf3d479cd8ba5d9085f7b8d441d9e24b11c3cfc2d7513f7563c",
+    "2026_11_19_000001_track_telegram_bot_blocks": "78d1bb6567a1252b82adaf75c5fea05e846f0d9d8969e79f657afe8a6480d11c",
+    "2026_11_25_000001_add_cash_handover_to_request_tranches": "9e987f472c802b2b95545b846b240fe1da5933730352570b3420de9e0f8ebfdf",
+    "2026_11_30_000001_track_delivered_draft_expiration_warnings": "c06a009142222c4795e5394dbe38ed543a96b4c28e88c6890072c54ff6d79185"
 }

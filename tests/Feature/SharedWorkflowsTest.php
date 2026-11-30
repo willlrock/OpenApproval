@@ -101,10 +101,34 @@ test('Telegram price edits stay in the dialog and never alter processed requests
 })->with(['pending_supply', 'pending_approval', 'approved', 'paid', 'cancelled']);
 
 test('quantity updates invalidate the old conversion and preserve a snapshot', function () {
+    $old = $this->request->approvals()->create(['approver_id' => $this->signer->id, 'level' => 1, 'status' => 'approved']);
+    app(SupplyWorkflow::class)->updateQuantity($this->request->id, $this->item->id, $this->director, ['quantity' => 1.5, 'revision' => 1]);
+    expect($this->request->fresh()->revision)->toBe(1);
     app(SupplyWorkflow::class)->updateQuantity($this->request->id, $this->item->id, $this->director, ['quantity' => 2, 'revision' => 1]);
     expect(fn () => app(SupplyWorkflow::class)->convert($this->request->id, $this->director, $this->data))->toThrow(ValidationException::class);
-    expect($this->request->fresh()->revision)->toBe(2)->and(DB::table('request_revisions')->count())->toBe(1);
+    $current = $this->request->fresh();
+    expect($current->revision)->toBe(2)->and($current->status)->toBe('pending_approval')
+        ->and($current->approvals()->sole()->status)->toBe('pending')
+        ->and($current->approvals()->sole()->id)->not->toBe($old->id);
+    $snapshot = json_decode(DB::table('request_revisions')->sole()->snapshot, true);
+    expect($snapshot['approvals'][0]['status'])->toBe('approved')
+        ->and((float) $snapshot['items'][0]['quantity'])->toBe(1.5);
+    app(\App\Services\ApprovalWorkflow::class)->approve($current->id, $this->signer, null, 2);
+    expect($current->fresh()->status)->toBe('pending_supply');
 });
+
+test('supply conversion rejects expired dates without altering the request', function (string $field) {
+    $data = $this->data;
+    if ($field === 'previous') {
+        $this->request->update(['deadline_date' => today()->subDay()]);
+        unset($data['deadline_date']);
+    } else {
+        data_set($data, $field, today()->subDay()->toDateString());
+    }
+    $this->actingAs($this->director)->postJson(route('supply.requests.convert', $this->request), $data)
+        ->assertUnprocessable()->assertJsonValidationErrors([$field === 'previous' ? 'deadline_date' : $field]);
+    expect($this->request->fresh()->status)->toBe('pending_supply');
+})->with(['previous', 'deadline_date', 'deadline_from_supplier', 'tranches.0.due_date']);
 
 test('conversion preserves old decisions and replaces the author signature', function () {
     $this->request->update(['applicant_signature_snapshot_path' => 'original.png', 'applicant_signature_sha256' => hash('sha256', 'original')]);
@@ -132,7 +156,8 @@ test('Telegram conversion uses the same schedule and delivery date contract', fu
     $dialog->currency = 'UZS';
     $dialog->supplierName = 'Vendor';
     $dialog->transactionType = 'bank';
-    $dialog->deadlineDate = $this->data['deadline_from_supplier'];
+    $dialog->deadlineDate = $this->data['deadline_date'];
+    $dialog->supplierDeadlineDate = $this->data['deadline_from_supplier'];
     $dialog->approvers = [$this->signer->id];
     $dialog->itemPrices = [$this->item->id => 100];
     $dialog->isPrepayment = true;
@@ -140,6 +165,7 @@ test('Telegram conversion uses the same schedule and delivery date contract', fu
     $dialog->submit($bot);
     $r = $this->request->fresh();
     expect($r->status)->toBe('pending_approval')->and($r->revision)->toBe(2)
+        ->and($r->deadline_date->toDateString())->toBe($this->data['deadline_date'])
         ->and($r->deadline_from_supplier->toDateString())->toBe($this->data['deadline_from_supplier'])
         ->and($r->tranches->pluck('amount')->all())->toBe(['50.00', '100.00']);
 });
@@ -160,7 +186,8 @@ test('project deletion and author deactivation preserve paid data at HTTP and da
         $this->patch(route('users.activation', $id), ['is_active' => false])->assertSessionHasNoErrors();
         expect($this->author->fresh()->is_active)->toBeFalse();
     } else {
-        $this->delete(route('projects.delete', $id))->assertSessionHasErrors('error');
+        $this->delete(route('projects.delete', $id))->assertSessionHasNoErrors();
+        expect((bool) $this->project->fresh()->is_active)->toBeFalse();
     }
     expect(fn () => DB::transaction(fn () => DB::table($target)->where('id', $id)->delete()))->toThrow(Illuminate\Database\QueryException::class);
     expect(ApprovalRequest::withTrashed()->find($this->request->id))->not->toBeNull()->and($this->request->tranches()->count())->toBe(1);
@@ -276,10 +303,10 @@ test('web cannot reject a tranche without a reason or outside its project', func
     $this->actingAs($accountant)->putJson(route('finance.tranches.update', [$this->request->id, $tranche->id]),
         ['status' => 'failed', 'failure_reason' => 'No funds'])->assertNotFound();
     $accountant->projects()->attach($this->project);
-    $this->putJson(route('finance.tranches.update', [$this->request->id, $tranche->id]), ['status' => 'failed'])
+    $this->putJson(route('finance.tranches.update', [$this->request->id, $tranche->id]), ['status' => 'failed', 'state_token' => $tranche->stateToken()])
         ->assertJsonValidationErrors('failure_reason');
     $this->putJson(route('finance.tranches.update', [$this->request->id, $tranche->id]),
-        ['status' => 'failed', 'failure_reason' => 'No funds'])->assertRedirect();
+        ['status' => 'failed', 'state_token' => $tranche->stateToken(), 'failure_reason' => 'No funds'])->assertRedirect();
     expect($tranche->fresh()->failure_reason)->toBe('No funds');
 });
 
@@ -292,9 +319,13 @@ test('archive updates work without mass assignment and cast as a date', function
 test('failed Sheets delivery does not block messages and successful steps are not repeated', function () {
     Log::spy();
     $this->request->update(['status' => 'rejected']);
-    config(['google_sheets.spreadsheet_id' => 'test-sheet']);
+    config(['google_sheets.spreadsheet_id' => 'test-sheet', 'google_sheets.sheet_name' => 'Requests']);
     \Revolution\Google\Sheets\Facades\Sheets::shouldReceive('spreadsheet')->twice()->with('test-sheet')->andReturnSelf();
     \Revolution\Google\Sheets\Facades\Sheets::shouldReceive('sheet')->twice()->andReturnSelf();
+    \Revolution\Google\Sheets\Facades\Sheets::shouldReceive('range')->with("'Requests'!A:A")->twice()->andReturnSelf();
+    \Revolution\Google\Sheets\Facades\Sheets::shouldReceive('range')->with("'Requests'!A:H")->twice()->andReturnSelf();
+    \Revolution\Google\Sheets\Facades\Sheets::shouldReceive('valueRenderOption')->with('UNFORMATTED_VALUE')->twice()->andReturnSelf();
+    \Revolution\Google\Sheets\Facades\Sheets::shouldReceive('all')->twice()->andReturn([]);
     $attempt = 0;
     \Revolution\Google\Sheets\Facades\Sheets::shouldReceive('append')->twice()->andReturnUsing(function () use (&$attempt) {
         if (++$attempt === 1) {
@@ -338,7 +369,7 @@ test('a failed recipient does not truncate other recipients or the next approver
     $bot->shouldReceive('sendMessage')->andReturnUsing(function ($text, $chat_id) use (&$sent, &$fail) {
         if ($chat_id === $this->author->telegram_id && $fail) {
             $fail = false;
-            throw new \SergiX44\Nutgram\Telegram\Exceptions\TelegramException('Secret transport URL', 403);
+            throw new \SergiX44\Nutgram\Telegram\Exceptions\TelegramException('Secret transport URL', 429);
         }
         $sent[$chat_id][] = $text;
     });
@@ -350,7 +381,7 @@ test('a failed recipient does not truncate other recipients or the next approver
         $effects->deliver($id);
         $this->fail('Delivery must remain pending for the failed recipient.');
     } catch (RuntimeException $error) {
-        expect($error->getMessage())->toContain('message-page:'.$this->author->id.':0', 'TelegramException (code 403)')
+        expect($error->getMessage())->toContain('message-page:'.$this->author->id.':0', 'TelegramException (code 429)')
             ->not->toContain('Secret transport URL');
         expect($error->getPrevious())->toBeNull();
     }
@@ -521,6 +552,29 @@ test('outdated effect never sends a notification for a newer revision', function
     app()->instance(Nutgram::class, $bot);
     app(RequestEffects::class)->deliver(DB::table('request_effects')->value('id'));
     expect(DB::table('request_effects')->value('completed_at'))->not->toBeNull();
+});
+
+test('a revised request stops an old outbox effect before protocol and spreadsheet writes', function () {
+    $this->request->update(['type' => 'approval', 'status' => 'approved']);
+    $effects = app(RequestEffects::class);
+    $effects->record($this->request, 'approved:123');
+    $requestId = $this->request->id;
+    $changed = false;
+    ApprovalRequest::retrieved(function (ApprovalRequest $request) use ($requestId, &$changed): void {
+        if ($request->id === $requestId && ! $changed) {
+            $changed = true;
+            DB::table('approval_requests')->where('id', $requestId)->update(['revision' => 2, 'status' => 'pending_approval']);
+        }
+    });
+    config(['google_sheets.spreadsheet_id' => 'synthetic-sheet']);
+    \Revolution\Google\Sheets\Facades\Sheets::shouldReceive('spreadsheet')->never();
+    $this->mock(App\Services\PdfGeneratorService::class)->shouldNotReceive('generateProtocol');
+
+    $effects->deliver(DB::table('request_effects')->value('id'));
+
+    expect($this->request->fresh()->revision)->toBe(2)
+        ->and($this->request->fresh()->pdf_url)->toBeNull()
+        ->and(DB::table('request_effects')->value('completed_at'))->not->toBeNull();
 });
 
 test('manual payment text cannot become an arbitrary Telegram download', function () {

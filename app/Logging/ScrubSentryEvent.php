@@ -42,6 +42,8 @@ class ScrubSentryEvent
         $tags = array_intersect_key(Context::all(), array_flip([
             'correlation_id', 'source', 'route', 'http_method', 'http_status',
             'job_id', 'job_class', 'queue', 'queue_connection', 'attempt', 'command',
+            'import_operation', 'import_stage', 'transfer_stage', 'failure_status',
+            'upstream_status', 'curl_errno', 'exception_type',
         ]));
         $safe->setTags(array_map(fn ($value) => $redactor->text((string) $value), array_filter($tags, fn ($value) => is_scalar($value))));
         $safe->setExceptions(array_map(function (ExceptionDataBag $exception) use ($redactor): ExceptionDataBag {

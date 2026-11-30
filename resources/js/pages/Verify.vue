@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { Head } from '@inertiajs/vue3';
 import { Check, X, Clock, ShieldCheck, ShieldAlert } from 'lucide-vue-next';
-import MoneyAmount from '@/components/patterns/MoneyAmount.vue';
-import { requestStatusLabels } from '@/lib/requestLabels';
+import { RequestStatus, requestStatusLabels } from '@/lib/requestLabels';
 
 interface Approval {
     level: number;
@@ -19,11 +18,12 @@ interface RequestData {
     effective_date_label: string | null;
     name: string;
     status: string;
-    total_price: number | null;
-    currency: string | null;
+    publication_status: 'current' | 'archived' | 'revoked';
+    legacy_verification: boolean;
     project: string | null;
     applicant: string | null;
     created_at: string;
+    finalized_at: string | null;
     approvals: Approval[];
 }
 
@@ -65,10 +65,16 @@ const approvalStatusIcons: Record<string, any> = {
                 class="mb-6 rounded-lg border bg-muted p-4 text-center text-sm text-foreground"
             >
                 {{
-                    verified
-                        ? 'Документ найден в системе TEG Approval Bot. Текущее состояние согласования указано ниже.'
-                        : 'Подлинность документа не подтверждена. Обратитесь к отправителю.'
+                    request.publication_status === 'revoked'
+                        ? 'Документ отозван.'
+                        : request.publication_status === 'archived'
+                          ? 'Архивная версия документа.'
+                          : 'Документ зарегистрирован в OpenApproval.'
                 }}
+                <p v-if="request.legacy_verification" class="mt-2">
+                    Имена показаны по текущему справочнику. В этой версии имена
+                    при выпуске не сохранялись.
+                </p>
             </div>
 
             <dl class="space-y-3 text-sm">
@@ -128,11 +134,12 @@ const approvalStatusIcons: Record<string, any> = {
                         class="min-w-0 text-right font-medium break-words text-foreground"
                         :class="{
                             'text-emerald-600 dark:text-emerald-400':
-                                request.status === 'approved',
+                                request.status === RequestStatus.APPROVED,
                             'text-red-600 dark:text-red-400':
-                                request.status === 'rejected',
+                                request.status === RequestStatus.REJECTED,
                             'text-amber-600 dark:text-amber-400':
-                                request.status === 'pending_approval',
+                                request.status ===
+                                RequestStatus.PENDING_APPROVAL,
                         }"
                     >
                         {{ statusLabels[request.status] ?? request.status }}
@@ -161,33 +168,28 @@ const approvalStatusIcons: Record<string, any> = {
                     </dd>
                 </div>
                 <div
-                    v-if="
-                        request.total_price !== null &&
-                        request.total_price !== undefined
-                    "
-                    class="grid grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)] gap-3 border-b border-gray-100 pb-2 dark:border-gray-800"
-                >
-                    <dt class="text-gray-500 dark:text-gray-400">Сумма</dt>
-                    <dd
-                        class="min-w-0 text-right font-bold break-words text-gray-900 dark:text-gray-100"
-                    >
-                        <MoneyAmount
-                            :amount="request.total_price"
-                            :currency="request.currency"
-                            class="justify-end"
-                        />
-                    </dd>
-                </div>
-                <div
                     class="grid grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)] gap-3 border-b border-gray-100 pb-2 dark:border-gray-800"
                 >
                     <dt class="text-gray-500 dark:text-gray-400">
-                        Дата создания
+                        Дата создания заявки
                     </dt>
                     <dd
                         class="min-w-0 text-right break-words text-gray-900 dark:text-gray-100"
                     >
                         {{ request.created_at }}
+                    </dd>
+                </div>
+                <div
+                    v-if="request.finalized_at"
+                    class="grid grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)] gap-3 border-b border-gray-100 pb-2 dark:border-gray-800"
+                >
+                    <dt class="text-gray-500 dark:text-gray-400">
+                        Дата утверждения
+                    </dt>
+                    <dd
+                        class="min-w-0 text-right break-words text-gray-900 dark:text-gray-100"
+                    >
+                        {{ request.finalized_at }}
                     </dd>
                 </div>
             </dl>
@@ -250,7 +252,7 @@ const approvalStatusIcons: Record<string, any> = {
             </div>
 
             <p class="mt-6 text-center text-xs text-muted-foreground">
-                TEG Approval & Supply Bot · Электронное согласование
+                OpenApproval · Электронное согласование
             </p>
         </div>
     </div>

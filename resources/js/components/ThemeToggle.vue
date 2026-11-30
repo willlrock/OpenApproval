@@ -36,7 +36,7 @@ function toggle() {
                 <Button
                     variant="ghost"
                     size="icon"
-                    class="h-9 w-9 cursor-pointer"
+                    class="h-11 w-11 cursor-pointer md:h-9 md:w-9"
                     :aria-label="label + '. Переключить тему'"
                     @click="toggle"
                 >

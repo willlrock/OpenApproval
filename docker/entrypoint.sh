@@ -12,7 +12,7 @@ case "${RUN_MIGRATIONS:-true}" in true|false) ;; *) echo 'RUN_MIGRATIONS must be
 # Wait for database
 echo "⏳ Waiting for database..."
 database_ready=false
-for attempt in {1..60}; do
+for _attempt in {1..60}; do
     if php artisan db:monitor --databases=pgsql > /dev/null 2>&1; then database_ready=true; break; fi
     sleep 2
 done

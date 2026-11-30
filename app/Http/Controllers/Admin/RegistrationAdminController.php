@@ -3,15 +3,19 @@
 namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
+use App\Models\Role;
 use App\Models\User;
+use App\Services\RegistrationReview;
+use App\Services\UserAdministration;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
 use SergiX44\Nutgram\Nutgram;
 
 class RegistrationAdminController extends Controller
 {
-    public function registrations(Request $request)
+    public function registrations(Request $request, UserAdministration $administration)
     {
+        $request->validate(['search' => 'nullable|string|max:255']);
         $query = User::query();
 
         if ($request->filled('status')) {
@@ -21,14 +25,11 @@ class RegistrationAdminController extends Controller
         }
 
         if ($request->filled('search')) {
-            $search = $request->search;
-            $query->where(function ($q) use ($search) {
-                $q->where('full_name', 'like', "%{$search}%")
-                    ->orWhere('username', 'like', "%{$search}%");
-            });
+            $query->search($request->search, includePhone: true);
         }
 
-        $deptLabels = \App\Models\Department::activeList();
+        $query->with(['departments', 'roleRelation:id,name']);
+        $rejectionReasons = RegistrationReview::reasonLabels('ru');
 
         $users = $query->orderByDesc('created_at')
             ->paginate(20)
@@ -37,11 +38,15 @@ class RegistrationAdminController extends Controller
                 'id' => $u->id,
                 'telegram_id' => $u->telegram_id,
                 'full_name' => $u->full_name,
+                'title' => $u->title,
+                'registration_token' => $u->registration_token,
+                'rejection_reason' => $rejectionReasons[$u->registration_rejection_reason] ?? null,
                 'username' => $u->username,
                 'phone' => $u->phone,
-                'department' => $u->department,
-                'department_label' => $u->department ? ($deptLabels[$u->department] ?? $u->department) : null,
+                'department' => $u->departments->pluck('name')->implode(', ') ?: null,
+                'department_label' => $u->departments->pluck('name')->implode(', ') ?: null,
                 'account_status' => $u->account_status,
+                'can_edit_name' => $administration->canRename($request->user(), $u),
                 'signature_url' => $u->signature_path && (! $u->isSuperAdmin() || $request->user()->isSuperAdmin()) ? route('users.signature.show', $u->id) : null,
                 'created_at' => $u->created_at?->format('d.m.Y H:i'),
             ]);
@@ -52,7 +57,7 @@ class RegistrationAdminController extends Controller
         // Users who tapped /start but never finished the registration wizard.
         $newCount = User::where('account_status', 'new')->count();
 
-        $roles = \App\Models\Role::orderBy('name')->get();
+        $roles = Role::orderBy('name')->get();
         $projects = \App\Models\Project::where('is_active', true)->orderBy('name')->get();
         $departments = \App\Models\Department::active()
             ->with('project')
@@ -66,6 +71,7 @@ class RegistrationAdminController extends Controller
             'roles' => $roles,
             'projects' => $projects,
             'departments' => $departments,
+            'rejectionReasons' => $rejectionReasons,
         ]);
     }
 
@@ -73,7 +79,9 @@ class RegistrationAdminController extends Controller
     {
         $request->validate([
             'role_id' => 'required|exists:roles,id',
+            'expected_status' => 'sometimes|required|in:pending,rejected',
             'title' => 'nullable|string|max:100',
+            'registration_token' => 'nullable|string|size:16',
             'project_ids' => 'required|array',
             'project_ids.*' => 'exists:projects,id',
             'department_ids' => 'required|array',
@@ -82,41 +90,26 @@ class RegistrationAdminController extends Controller
 
         // Role hierarchy: only superadmin can assign admin/superadmin roles
         $actingUser = auth()->user();
-        $assignedRole = \App\Models\Role::findOrFail($request->role_id);
-        if (in_array($assignedRole->name, ['admin', 'superadmin']) && ! $actingUser->isSuperAdmin()) {
+        $assignedRole = Role::findOrFail($request->role_id);
+        if (Role::isAdministrative($assignedRole->name) && ! $actingUser->isSuperAdmin()) {
             return back()->withErrors(['role_id' => 'Только суперадмин может назначать роль администратора.']);
         }
 
-        $user = User::findOrFail($id);
-
         $updateData = [
-            'account_status' => 'approved',
             'role_id' => $request->role_id,
-            'title' => $request->title,
         ];
-
-        // Every approved role needs a way to sign in to the web workspace.
-        $temporaryPassword = null;
-        if (empty($user->password)) {
-            $temporaryPassword = app(\App\Services\PasswordChangeService::class)->temporaryPassword();
-            $updateData['password'] = $temporaryPassword;
-            $updateData['password_change_required'] = true;
+        if ($request->has('title')) {
+            $updateData['title'] = $request->title;
         }
 
-        app(\App\Services\UserAdministration::class)->update($request->user(), $user->id, $updateData,
-            $request->project_ids, $request->department_ids);
+        [$user, $temporaryPassword] = app(UserAdministration::class)->approveRegistration($request->user(), $id, $updateData,
+            $request->project_ids, $request->department_ids, $request->input('expected_status'), $request->registration_token);
 
         // Notify via Telegram
         try {
             $bot = app(Nutgram::class);
             $userLang = $user->lang ?? 'ru';
-            $channelInvite = config('telegram.channel_invite_url');
-            $groupKeyboard = $channelInvite ? \SergiX44\Nutgram\Telegram\Types\Keyboard\InlineKeyboardMarkup::make()->addRow(
-                \SergiX44\Nutgram\Telegram\Types\Keyboard\InlineKeyboardButton::make(
-                    text: $userLang === 'ru' ? '👥 Вступить в канал' : '👥 Join Channel',
-                    url: $channelInvite
-                )
-            ) : null;
+            $groupKeyboard = app(\App\Services\TelegramChannelInvitation::class)->keyboard($userLang);
             app(\App\Services\TelegramNotificationMessage::class)->sendTranslated(
                 $bot, 'notifications.registration_approved', [
                     'login' => route('login'),
@@ -124,7 +117,7 @@ class RegistrationAdminController extends Controller
                 ], $userLang, $user->telegram_id, $groupKeyboard
             );
         } catch (\Exception $e) {
-            \Illuminate\Support\Facades\Log::warning("Could not notify user {$user->id}: ".$e->getMessage());
+            \Illuminate\Support\Facades\Log::warning('registration.notification_failed', ['user_id' => $user->id, 'exception_type' => $e::class, 'error_code' => $e->getCode()]);
         }
 
         return back()->with('success', "Пользователь {$user->full_name} одобрен")
@@ -133,16 +126,9 @@ class RegistrationAdminController extends Controller
 
     public function rejectRegistration(Request $request, $id)
     {
-        $user = User::findOrFail($id);
-        app(\App\Services\UserAdministration::class)->rejectRegistration($request->user(), $user->id);
-
-        // Notify via Telegram
-        try {
-            $bot = app(Nutgram::class);
-            app(\App\Services\TelegramNotificationMessage::class)->sendTranslated($bot, 'notifications.registration_rejected', [], $user->lang ?? 'ru', $user->telegram_id);
-        } catch (\Exception $e) {
-            \Illuminate\Support\Facades\Log::warning("Could not notify user {$user->id}: ".$e->getMessage());
-        }
+        $request->validate(['reason' => 'nullable|string|max:20', 'registration_token' => 'nullable|string|size:16']);
+        $user = app(UserAdministration::class)->rejectRegistration($request->user(), $id, $request->reason, $request->registration_token);
+        app(RegistrationReview::class)->notifyRejected($user);
 
         return back()->with('success', "Пользователь {$user->full_name} отклонён");
     }

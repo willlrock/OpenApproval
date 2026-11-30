@@ -12,6 +12,12 @@ const props = defineProps<{
 const expanded = ref(false);
 const contentId = useId();
 const remaining = computed(() => props.items.slice(1));
+// Long names wrap, so the chip is a rounded rectangle rather than a pill.
+// Inactive links keep full contrast: a dashed border and a word, not opacity.
+const chipClass = (inactive?: boolean) => [
+    'max-w-full rounded-lg text-sm font-normal [overflow-wrap:anywhere] whitespace-normal',
+    inactive && 'border-dashed text-muted-foreground',
+];
 </script>
 
 <template>
@@ -21,11 +27,9 @@ const remaining = computed(() => props.items.slice(1));
             v-if="items.length"
             class="flex flex-wrap items-center gap-x-2 gap-y-1 sm:min-h-11"
         >
-            <Badge
-                variant="outline"
-                class="max-w-full text-sm font-normal [overflow-wrap:anywhere] whitespace-normal"
-                :class="items[0].inactive && 'line-through opacity-50'"
-                >{{ items[0].name }}</Badge
+            <Badge variant="outline" :class="chipClass(items[0].inactive)"
+                >{{ items[0].name
+                }}<span v-if="items[0].inactive"> · неактивен</span></Badge
             >
             <Button
                 v-if="remaining.length"
@@ -53,9 +57,9 @@ const remaining = computed(() => props.items.slice(1));
                 v-for="item in remaining"
                 :key="item.id"
                 variant="outline"
-                class="max-w-full text-sm font-normal [overflow-wrap:anywhere] whitespace-normal"
-                :class="item.inactive && 'line-through opacity-50'"
-                >{{ item.name }}</Badge
+                :class="chipClass(item.inactive)"
+                >{{ item.name
+                }}<span v-if="item.inactive"> · неактивен</span></Badge
             >
         </div>
     </div>

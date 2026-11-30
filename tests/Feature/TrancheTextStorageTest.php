@@ -24,7 +24,7 @@ test('paying with the maximum web comment and proof preserves every character', 
     $comment = str_repeat('Я', 500);
     $proof = str_repeat('Б', 500);
     $this->actingAs($this->actor)->putJson(route('finance.tranches.update', [$this->request->id, $this->tranche->id]), [
-        'status' => 'paid', 'comment' => $comment, 'payment_proof' => $proof,
+        'status' => 'paid', 'state_token' => $this->tranche->stateToken(), 'comment' => $comment, 'payment_proof' => $proof,
     ])->assertRedirect()->assertSessionHasNoErrors();
     expect($this->tranche->fresh()->comment)->toBe($comment)->and($this->tranche->fresh()->payment_proof)->toBe($proof)
         ->and($this->request->fresh()->status)->toBe('paid');

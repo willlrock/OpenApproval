@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\ApprovalRequest;
 use App\Models\Project;
 use App\Models\User;
+use App\Support\RequestStatus;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
@@ -14,10 +15,10 @@ class ApprovalRouteRecovery
     /** Caller holds the workflow lock and changed user's lock, in the access transaction. */
     public function accessChanged(User $user, User $actor): void
     {
-        $requests = ApprovalRequest::whereIn('status', ['pending_approval', 'approval_paused'])
+        $requests = ApprovalRequest::whereIn('status', RequestStatus::IN_APPROVAL)
             ->where(fn ($q) => $q->whereHas('approvals', fn ($a) => $a->where('approver_id', $user->id)
                 ->where('status', 'pending')->whereColumn('level', '>=', 'approval_requests.expected_approval_level'))
-                ->orWhere(fn ($r) => $r->where('status', 'approval_paused')->where('applicant_id', $user->id)))
+                ->orWhere(fn ($r) => $r->where('status', RequestStatus::APPROVAL_PAUSED)->where('applicant_id', $user->id)))
             ->orderBy('id')->lockForUpdate()->get();
         foreach ($requests as $request) {
             $pending = $request->approvals()->where('approver_id', $user->id)->where('status', 'pending')
@@ -25,7 +26,7 @@ class ApprovalRouteRecovery
             if ($pending) {
                 $this->pauseIfUnavailable($request, $user, $actor);
             }
-            if ($request->status === 'approval_paused' && $request->applicant_id === $user->id && ! $this->responsibleAvailable($request)) {
+            if ($request->status === RequestStatus::APPROVAL_PAUSED && $request->applicant_id === $user->id && ! $this->responsibleAvailable($request)) {
                 app(RequestEffects::class)->record($request, 'route-owner-unavailable:'.$user->id, ['unavailable' => $request->route_unavailable ?? []]);
             }
         }
@@ -39,7 +40,7 @@ class ApprovalRouteRecovery
         }
 
         $requests = ApprovalRequest::where('project_id', $project->id)
-            ->whereIn('status', ['pending_approval', 'approval_paused'])
+            ->whereIn('status', RequestStatus::IN_APPROVAL)
             ->with(['approvals' => fn ($q) => $q->orderBy('level'), 'approvals.approver'])
             ->orderBy('id')->lockForUpdate()->get();
         foreach ($requests as $request) {
@@ -50,10 +51,21 @@ class ApprovalRouteRecovery
             // Previously delivered pause events may have reached only the owner.
             // If there is no new participant event, notify the administrators
             // that the inactive project also made that owner unavailable.
-            if ($request->status === 'approval_paused' && $request->route_recovery_sequence === $sequence) {
+            if ($request->status === RequestStatus::APPROVAL_PAUSED && $request->route_recovery_sequence === $sequence) {
                 app(RequestEffects::class)->record($request, 'route-owner-unavailable:'.$request->applicant_id,
                     ['unavailable' => $request->route_unavailable ?? []]);
             }
+        }
+    }
+
+    public function reconcileRestored(ApprovalRequest $request, User $actor): void
+    {
+        if ($request->status !== RequestStatus::PENDING_APPROVAL) {
+            return;
+        }
+        foreach ($request->approvals()->where('status', 'pending')
+            ->where('level', '>=', $request->expected_approval_level)->with('approver')->get() as $approval) {
+            $this->pauseIfUnavailable($request, $approval->approver, $actor);
         }
     }
 
@@ -64,7 +76,7 @@ class ApprovalRouteRecovery
             return;
         }
         $unavailable[] = ['id' => $user->id, 'name' => $user->full_name, 'changed_by' => $actor->id, 'at' => now()->toIso8601String()];
-        $request->update(['status' => 'approval_paused', 'route_unavailable' => $unavailable,
+        $request->update(['status' => RequestStatus::APPROVAL_PAUSED, 'route_unavailable' => $unavailable,
             'approval_paused_at' => $request->approval_paused_at ?? now(),
             'route_recovery_sequence' => $request->route_recovery_sequence + 1, 'route_draft' => null]);
         app(RequestEffects::class)->record($request, 'route-paused:'.$user->id, ['unavailable' => $unavailable]);
@@ -72,39 +84,17 @@ class ApprovalRouteRecovery
 
     private function responsibleAvailable(ApprovalRequest $request): bool
     {
-        $owner = $request->applicant?->fresh();
-        if (! $owner?->isApproved() || ! \App\Models\Project::whereKey($request->project_id)->where('is_active', true)->exists()
-            || (! $owner->hasRole(['admin', 'superadmin']) && ! $owner->projects()->where('projects.id', $request->project_id)->exists())) {
-            return false;
-        }
-
-        return ! $request->supply_applicant_id || $owner->isSupplyDirector();
+        return app(ApprovalRecoveryAccess::class)->responsibleAvailable($request);
     }
 
     public function canRecover(ApprovalRequest $request, User $actor): bool
     {
-        $actor = $actor->fresh();
-        if ($request->status !== 'approval_paused' || ! $actor?->isApproved()) {
-            return false;
-        }
-        if ($actor->hasRole(['admin', 'superadmin'])) {
-            // Preserve administrative hierarchy when an administrator takes over.
-            return $actor->isSuperAdmin() || $request->applicant_id === $actor->id
-                || ! $request->applicant?->hasRole(['admin', 'superadmin']);
-        }
-
-        return $request->applicant_id === $actor->id && $this->responsibleAvailable($request);
+        return app(ApprovalRecoveryAccess::class)->canRecover($request, $actor);
     }
 
     public function recipients(ApprovalRequest $request)
     {
-        if ($this->responsibleAvailable($request)) {
-            return collect([$request->applicant->fresh()]);
-        }
-
-        return User::where('account_status', 'approved')->where('is_active', true)
-            ->whereHas('roleRelation', fn ($q) => $q->whereIn('name', ['admin', 'superadmin']))->get()
-            ->filter(fn ($u) => $this->canRecover($request, $u));
+        return app(ApprovalRecoveryAccess::class)->recipients($request);
     }
 
     public function editor(int $id, User $actor): array
@@ -146,10 +136,10 @@ class ApprovalRouteRecovery
             $this->assertChain($request, $ids);
             app(RequestHistory::class)->archive($request);
             $request->approvals()->delete();
-            foreach ($ids as $index => $approver) {
+            foreach (array_values($ids) as $index => $approver) {
                 $request->approvals()->create(['approver_id' => $approver, 'level' => $index + 1, 'status' => 'pending']);
             }
-            $request->update(['revision' => $request->revision + 1, 'status' => 'pending_approval', 'expected_approval_level' => 1,
+            $request->update(['revision' => $request->revision + 1, 'status' => RequestStatus::PENDING_APPROVAL, 'expected_approval_level' => 1,
                 'document_version' => $request->isManagementDocument() ? $request->document_version + 1 : $request->document_version,
                 'route_unavailable' => null, 'route_draft' => null, 'approval_paused_at' => null,
                 'route_recovery_sequence' => $request->route_recovery_sequence + 1]);

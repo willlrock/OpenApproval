@@ -7,7 +7,6 @@ use App\Services\PasswordChangeService;
 use App\Services\UserAdministration;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
 class ResetAccountPassword extends Command
@@ -26,7 +25,7 @@ class ResetAccountPassword extends Command
         }
         $password = $passwords->temporaryPassword();
         try {
-            DB::transaction(function () use ($phone, $password, $administration) {
+            DB::transaction(function () use ($phone, $password, $administration, $passwords) {
                 $administration->lockAdministrators();
                 $ids = app(\App\Services\PhoneIdentity::class)->matches($phone)->modelKeys();
                 $users = User::whereKey($ids)->lockForUpdate()->get();
@@ -34,13 +33,7 @@ class ResetAccountPassword extends Command
                 if ($users->count() !== 1 || $currentIds !== $ids || ! $users->first()->isApproved()) {
                     throw ValidationException::withMessages(['phone' => 'Exactly one approved account must match. No account was changed.']);
                 }
-                $user = $users->first();
-                $user->forceFill([
-                    'password' => $password, 'password_change_required' => true, 'password_change_due_at' => null,
-                    'remember_token' => Str::random(60), 'telegram_link_token_hash' => null, 'telegram_link_expires_at' => null,
-                ])->save();
-                DB::table('sessions')->where('user_id', $user->id)->delete();
-                DB::table('web_password_recoveries')->where('user_id', $user->id)->delete();
+                $passwords->replace($users->first(), $password, temporary: true);
             });
         } catch (ValidationException $e) {
             $this->error($e->getMessage());

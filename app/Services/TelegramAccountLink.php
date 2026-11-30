@@ -48,6 +48,7 @@ class TelegramAccountLink
             $user->forceFill([
                 'telegram_id' => $telegramId,
                 'username' => $username,
+                'telegram_bot_blocked_at' => null,
                 'telegram_link_token_hash' => null,
                 'telegram_link_expires_at' => null,
             ])->save();

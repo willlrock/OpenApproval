@@ -102,6 +102,28 @@ test('web candidate list is scoped to the request and hides its author', functio
     $this->actingAs($foreign)->getJson('/supply/approvers?request_id='.$this->request->id)->assertNotFound();
 });
 
+test('an assigned treasurer can open and approve a request on the web', function () {
+    $treasurer = makeUserWithRole('treasurer');
+    $treasurer->projects()->attach($this->project);
+    $detail = route('requests.detail', $this->request);
+    $options = route('supply.approvers', ['request_id' => $this->request->id]);
+
+    $this->actingAs($treasurer)->get($detail)->assertNotFound();
+    $this->getJson($options)->assertNotFound();
+
+    $this->approval->update(['approver_id' => $treasurer->id]);
+    $this->get(route('my-approvals'))->assertInertia(fn ($page) => $page
+        ->where('active.data.0.id', $this->request->id));
+    $this->get($detail)->assertInertia(fn ($page) => $page
+        ->where('request.can_approve', true)
+        ->where('request.can_manage_payments', false));
+    $this->getJson($options)->assertOk()->assertJsonCount(1)->assertJsonPath('0.id', $this->signer->id);
+    $this->from($detail)->post(route('requests.approve', $this->request), ['revision' => 1])
+        ->assertRedirect($detail)->assertSessionHasNoErrors();
+    expect($this->approval->fresh()->status)->toBe('approved');
+    $this->getJson($options)->assertForbidden();
+});
+
 test('web reject and return actions check current project membership', function () {
     $this->signer->projects()->detach();
     $this->actingAs($this->signer)->postJson(route('requests.request-changes', $this->request->id), ['reason' => 'Fix', 'revision' => 1])->assertForbidden();

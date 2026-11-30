@@ -31,10 +31,11 @@ const { getInitials } = useInitials();
 
 <template>
     <header
-        class="flex h-16 shrink-0 items-center gap-2 border-b border-sidebar-border/70 px-6 transition-[width,height] ease-linear group-has-data-[collapsible=icon]/sidebar-wrapper:h-12 md:px-4"
+        class="flex h-16 shrink-0 items-center gap-2 border-b border-sidebar-border/70 px-4 transition-[width,height] ease-linear group-has-data-[collapsible=icon]/sidebar-wrapper:h-12 sm:px-6"
     >
-        <div class="flex flex-1 items-center gap-2">
-            <SidebarTrigger class="-ml-1" />
+        <div class="flex min-w-0 flex-1 items-center gap-2">
+            <!-- On a phone this is the only way into navigation: 44px target. -->
+            <SidebarTrigger class="-ml-2 h-11 w-11 md:-ml-1 md:h-9 md:w-9" />
             <template v-if="breadcrumbs && breadcrumbs.length > 0">
                 <Breadcrumbs :breadcrumbs="breadcrumbs" />
             </template>
@@ -48,7 +49,7 @@ const { getInitials } = useInitials();
                     <Button
                         variant="ghost"
                         size="icon"
-                        class="relative h-9 w-9 rounded-full"
+                        class="relative h-11 w-11 rounded-full md:h-9 md:w-9"
                         aria-label="Меню профиля"
                     >
                         <Avatar class="h-8 w-8 overflow-hidden rounded-full">

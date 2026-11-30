@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import { parse, compileScript } from '@vue/compiler-sfc';
 import ts from 'typescript';
 import * as Vue from 'vue';
+import { createAppModuleLoader } from './Support/app-modules.mjs';
 
 const require = createRequire(import.meta.url);
 const transpile = (source) =>
@@ -45,6 +46,7 @@ function projectActions(page = 'Projects', filters = {}) {
     const module = { exports: {} };
     let menuExists = true;
     const unmount = [];
+    const appModules = createAppModuleLoader();
     new Function(
         'require',
         'module',
@@ -63,12 +65,34 @@ function projectActions(page = 'Projects', filters = {}) {
                     usePage: () => ({
                         props: { auth: { user: { role: 'admin' } } },
                     }),
-                    useForm: (data) =>
-                        Vue.reactive({
+                    useForm: (data) => {
+                        const form = Vue.reactive({
                             ...data,
                             errors: {},
                             processing: false,
-                        }),
+                            clearErrors() {
+                                form.errors = {};
+                            },
+                            delete(url, options) {
+                                form.processing = true;
+                                calls.push({
+                                    url,
+                                    options: {
+                                        ...options,
+                                        onError(error) {
+                                            form.errors = error;
+                                            options.onError?.(error);
+                                        },
+                                        onFinish() {
+                                            form.processing = false;
+                                            options.onFinish?.();
+                                        },
+                                    },
+                                });
+                            },
+                        });
+                        return form;
+                    },
                     router: {
                         delete: (url, options) => calls.push({ url, options }),
                         get: (url, data, options) =>
@@ -83,7 +107,8 @@ function projectActions(page = 'Projects', filters = {}) {
                     }),
                 };
             if (name === '@/lib/formatCount') return countModule.exports;
-            if (name.startsWith('@/') || name === 'lucide-vue-next') return {};
+            if (name.startsWith('@/')) return appModules(name) ?? {};
+            if (name === 'lucide-vue-next') return {};
             return require(name);
         },
         module,
@@ -150,10 +175,23 @@ for (const [page, method, path, prefix] of [
 ]) {
     test(`${page}: cancellation, duplicate submission, server refusal and focus recovery`, () => {
         const { state, calls, focused, removeMenu } = projectActions(page);
+        const department = page === 'Departments';
+        const close = () => {
+            if (department) state.deleting.value = null;
+            else state.deleteDialogOpen.value = false;
+        };
+        const isOpen = () =>
+            department
+                ? Boolean(state.deleting.value)
+                : state.deleteDialogOpen.value;
+        const target = () =>
+            department ? state.deleting.value : state.deleteTarget.value;
+        const errors = () =>
+            department ? state.deleteForm.errors : state.deleteErrors.value;
         state[method]();
         state.confirmDelete({ id: 17, name: 'Record with a long name' });
         assert.equal(calls.length, 0, 'opening never sends deletion');
-        state.deleteDialogOpen.value = false;
+        close();
         state[method]();
         assert.equal(calls.length, 0, 'cancellation prevents submission');
         state.confirmDelete({ id: 17, name: 'Record' });
@@ -162,19 +200,19 @@ for (const [page, method, path, prefix] of [
         state.confirmDelete({ id: 99, name: 'Other record' });
         assert.equal(calls.length, 1);
         assert.equal(calls[0].url, `/dashboard/${path}/17`);
-        assert.equal(state.deleteTarget.value.id, 17);
+        assert.equal(target().id, 17);
         calls[0].options.onError({
             error: 'Cannot delete a record linked to requests',
         });
         calls[0].options.onFinish();
-        assert.equal(state.deleteDialogOpen.value, true);
+        assert.equal(isOpen(), true);
         assert.equal(
-            state.deleteErrors.value.error,
+            errors().error,
             'Cannot delete a record linked to requests',
         );
         state[method]();
         assert.equal(calls.length, 2);
-        state.deleteDialogOpen.value = false;
+        close();
         calls[1].options.onError({ error: 'Still linked' });
         calls[1].options.onFinish();
         assert.equal(state.rowError.value, 'Still linked');
@@ -182,7 +220,7 @@ for (const [page, method, path, prefix] of [
         state[method]();
         calls[2].options.onSuccess();
         calls[2].options.onFinish();
-        assert.equal(state.deleteDialogOpen.value, false);
+        assert.equal(isOpen(), false);
         const event = { preventDefault() {} };
         state.restoreDeleteFocus(event);
         removeMenu();

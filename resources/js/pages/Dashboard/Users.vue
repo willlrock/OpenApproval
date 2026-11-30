@@ -1,6 +1,5 @@
 <script setup lang="ts">
-import { router } from '@inertiajs/vue3';
-import { usePage } from '@inertiajs/vue3';
+import { router, usePage } from '@inertiajs/vue3';
 import {
     Search,
     Pencil,
@@ -30,6 +29,7 @@ import DirectoryGrid from '@/components/patterns/DirectoryGrid.vue';
 import DirectoryRelations from '@/components/patterns/DirectoryRelations.vue';
 import FormDialog from '@/components/patterns/FormDialog.vue';
 import FormField from '@/components/patterns/FormField.vue';
+import ListPagination from '@/components/patterns/ListPagination.vue';
 import PageHeader from '@/components/patterns/PageHeader.vue';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
@@ -57,14 +57,28 @@ import {
 } from '@/components/ui/select';
 import { useListFeedback } from '@/composables/useListFeedback';
 import AppLayout from '@/layouts/AppLayout.vue';
+import {
+    departmentRecommendationStatus,
+    recommendDepartments,
+} from '@/lib/departmentRecommendations';
 import { formatCount } from '@/lib/formatCount';
-import type { BreadcrumbItem } from '@/types';
+import { users as usersRoute } from '@/routes';
+import {
+    activation as userActivationRoute,
+    update as userUpdateRoute,
+} from '@/routes/users';
+import {
+    deleteMethod as userSignatureDeleteRoute,
+    upload as userSignatureUploadRoute,
+} from '@/routes/users/signature';
+import type { BreadcrumbItem, PaginatedData, ProjectOption } from '@/types';
 
 interface UserItem {
     id: number;
     is_active: boolean;
     can_manage_activation: boolean;
     telegram_id: string;
+    telegram_bot_blocked_at: string | null;
     full_name: string;
     username: string | null;
     phone: string | null;
@@ -76,19 +90,7 @@ interface UserItem {
     approvals_count: number;
     project_ids: number[];
     department_ids: number[];
-}
-
-interface PaginatedData<T> {
-    data: T[];
-    current_page: number;
-    last_page: number;
-    total: number;
-    links: { url: string | null; label: string; active: boolean }[];
-}
-
-interface ProjectOption {
-    id: number;
-    name: string;
+    department_project_ids: Record<number, number | null>;
 }
 
 interface DepartmentOption {
@@ -100,6 +102,7 @@ interface DepartmentOption {
 
 const props = defineProps<{
     users: PaginatedData<UserItem>;
+    telegramBlockedCount: number;
     filters: Record<string, string>;
     roles: { id: number; name: string }[];
     projects: ProjectOption[];
@@ -107,8 +110,7 @@ const props = defineProps<{
 }>();
 
 const breadcrumbs: BreadcrumbItem[] = [
-    { title: 'Обзор', href: '/dashboard' },
-    { title: 'Пользователи', href: '/dashboard/users' },
+    { title: 'Пользователи', href: usersRoute().url },
 ];
 
 const search = ref(props.filters.search ?? '');
@@ -120,20 +122,24 @@ const advancedFilterCount = computed(
         Number(roleFilter.value !== 'all') +
         Number(activeFilter.value !== 'all'),
 );
-const { loading: listLoading, error: listError } =
-    useListFeedback('/dashboard/users');
+const { loading: listLoading, error: listError } = useListFeedback(
+    usersRoute().url,
+);
 const editingUser = ref<UserItem | null>(null);
 const editDialogOpen = ref(false);
 const editForm = reactive({
+    full_name: '',
     phone: '',
     role: '',
     title: '',
     project_ids: [] as number[],
     department_ids: [] as number[],
 });
+const removedProjectDepartments = new Map<number, number[]>();
 const editErrors = ref<Record<string, string>>({});
 const editProcessing = ref(false);
 const activationUser = ref<UserItem | null>(null);
+const activationFromTelegram = ref(false);
 const activationDialogOpen = ref(false);
 const activationProcessing = ref(false);
 const activationError = ref('');
@@ -160,6 +166,19 @@ const currentUserRole = computed(
     () => (page.props.auth as any)?.user?.role ?? '',
 );
 const isSuperAdmin = computed(() => currentUserRole.value === 'superadmin');
+const canChangeEditedRole = computed(
+    () =>
+        isSuperAdmin.value ||
+        !['admin', 'superadmin'].includes(editingUser.value?.role ?? ''),
+);
+const availableRolesForEdit = computed(() =>
+    props.roles.filter(
+        ({ name }) =>
+            isSuperAdmin.value ||
+            !['admin', 'superadmin'].includes(name) ||
+            name === editingUser.value?.role,
+    ),
+);
 
 const createDialogOpen = ref(false);
 const createForm = reactive({
@@ -194,10 +213,9 @@ const availableRolesForCreate = computed(() => {
 });
 
 const createDepartments = computed(() => {
-    if (createForm.project_ids.length === 0) return props.departments;
     return props.departments.filter(
         (d) =>
-            d.project_id === null ||
+            d.project_id !== null &&
             createForm.project_ids.includes(d.project_id),
     );
 });
@@ -243,7 +261,7 @@ function submitCreate() {
     createErrors.value = {};
     createProcessing.value = true;
     router.post(
-        '/dashboard/users',
+        usersRoute().url,
         {
             full_name: createForm.full_name,
             phone: createForm.phone || null,
@@ -317,24 +335,34 @@ const roleLabels: Record<
 };
 
 const availableDepartments = computed(() => {
-    if (editForm.project_ids.length === 0) return props.departments;
     return props.departments.filter(
         (d) =>
-            d.project_id === null ||
-            editForm.project_ids.includes(d.project_id),
+            editForm.department_ids.includes(d.id) ||
+            (d.project_id !== null &&
+                editForm.project_ids.includes(d.project_id)),
     );
 });
+
+const editDepartments = computed(() =>
+    recommendDepartments(
+        availableDepartments.value,
+        editForm.project_ids,
+        editForm.role,
+    ),
+);
 
 const activeFiltersSummary = computed(() =>
     [
         roleFilter.value !== 'all'
             ? `Роль: ${roleLabels[roleFilter.value]?.label ?? roleFilter.value}`
             : '',
-        activeFilter.value !== 'all'
-            ? activeFilter.value === '1'
-                ? 'Аккаунт: активные'
-                : 'Аккаунт: деактивированные'
-            : '',
+        (
+            {
+                '1': 'Аккаунт: активные',
+                '0': 'Аккаунт: деактивированные',
+                telegram_blocked: 'Бот заблокирован',
+            } as Record<string, string>
+        )[activeFilter.value],
     ]
         .filter(Boolean)
         .join(' · '),
@@ -347,7 +375,7 @@ function applyFilters() {
     if (roleFilter.value && roleFilter.value !== 'all')
         params.role = roleFilter.value;
     if (activeFilter.value !== 'all') params.active = activeFilter.value;
-    router.get('/dashboard/users', params, {
+    router.get(usersRoute().url, params, {
         preserveState: true,
         preserveScroll: true,
         replace: true,
@@ -371,17 +399,34 @@ function resetFilters() {
     if (!willTriggerWatch) applyFilters();
 }
 
+function showTelegramBlocked() {
+    clearTimeout(searchTimeout);
+    const willTriggerWatch =
+        roleFilter.value !== 'all' || activeFilter.value !== 'telegram_blocked';
+    search.value = '';
+    roleFilter.value = 'all';
+    activeFilter.value = 'telegram_blocked';
+    if (!willTriggerWatch) applyFilters();
+}
+
+const telegramBlockedDate = new Intl.DateTimeFormat('ru-RU', {
+    dateStyle: 'short',
+    timeStyle: 'short',
+    timeZone: 'Asia/Tashkent',
+});
+
 function openEdit(user: UserItem) {
     if (editProcessing.value || signatureProcessing.value) return;
     editingUser.value = user;
+    editForm.full_name = user.full_name ?? '';
     editForm.phone = user.phone ?? '';
     editErrors.value = {};
     editForm.role = user.role;
     editForm.title = user.title ?? '';
     editForm.project_ids = [...(user.project_ids || [])];
     editForm.department_ids = [...(user.department_ids || [])];
-    signatureFile.value = null;
-    signaturePreview.value = null;
+    removedProjectDepartments.clear();
+    clearSignaturePreview();
     editDialogOpen.value = true;
 }
 
@@ -389,6 +434,7 @@ function closeEdit() {
     if (signatureProcessing.value) return;
     editDialogOpen.value = false;
     editingUser.value = null;
+    clearSignaturePreview();
 }
 
 function saveUser() {
@@ -397,15 +443,26 @@ function saveUser() {
     editErrors.value = {};
     editProcessing.value = true;
     router.put(
-        `/dashboard/users/${editingUser.value.id}`,
+        userUpdateRoute(editingUser.value.id).url,
         {
+            ...(editForm.full_name !== (editingUser.value.full_name ?? '')
+                ? { full_name: editForm.full_name }
+                : {}),
             ...(editForm.phone !== (editingUser.value.phone ?? '')
                 ? { phone: editForm.phone }
                 : {}),
-            role: editForm.role,
+            ...(editForm.role !== editingUser.value.role
+                ? { role: editForm.role }
+                : {}),
             title: editForm.title || null,
-            project_ids: editForm.project_ids,
-            department_ids: editForm.department_ids,
+            ...(JSON.stringify(editForm.project_ids.toSorted()) !==
+            JSON.stringify((editingUser.value.project_ids ?? []).toSorted())
+                ? { project_ids: editForm.project_ids }
+                : {}),
+            ...(JSON.stringify(editForm.department_ids.toSorted()) !==
+            JSON.stringify((editingUser.value.department_ids ?? []).toSorted())
+                ? { department_ids: editForm.department_ids }
+                : {}),
         },
         {
             preserveState: true,
@@ -421,25 +478,35 @@ function saveUser() {
     );
 }
 
-function confirmActivation(user: UserItem) {
+function confirmActivation(user: UserItem, fromTelegram = false) {
     if (activationProcessing.value) return;
     activationUser.value = user;
+    activationFromTelegram.value = fromTelegram;
     activationError.value = '';
     activationDialogOpen.value = true;
 }
 
 function restoreActivationFocus(event: Event) {
     event.preventDefault();
-    document.getElementById(`user-menu-${activationUser.value?.id}`)?.focus();
+    const id = activationUser.value?.id;
+    const suggestedAction = activationFromTelegram.value
+        ? document.getElementById(`user-telegram-action-${id}`)
+        : null;
+    (
+        suggestedAction ??
+        document.getElementById(`user-menu-${id}`) ??
+        document.getElementById('users-search')
+    )?.focus();
 }
 
 function updateActivation() {
     if (!activationUser.value || activationProcessing.value) return;
     activationProcessing.value = true;
     router.patch(
-        `/dashboard/users/${activationUser.value.id}/activation`,
+        userActivationRoute(activationUser.value.id).url,
         {
             is_active: !activationUser.value.is_active,
+            telegram_blocked_only: activationFromTelegram.value,
         },
         {
             preserveState: true,
@@ -460,11 +527,26 @@ function updateActivation() {
     );
 }
 
+function clearSignaturePreview() {
+    if (signaturePreview.value) URL.revokeObjectURL(signaturePreview.value);
+    signaturePreview.value = null;
+    signatureFile.value = null;
+}
+const signatureReason = ref('');
+watch(
+    () => editingUser.value?.id,
+    () => {
+        signatureReason.value = '';
+    },
+);
+onBeforeUnmount(clearSignaturePreview);
+
 function onSignatureSelected(event: Event) {
     if (editProcessing.value || signatureProcessing.value) return;
     const input = event.target as HTMLInputElement;
     const file = input.files?.[0];
     if (!file) return;
+    clearSignaturePreview();
     signatureFile.value = file;
     signaturePreview.value = URL.createObjectURL(file);
 }
@@ -481,24 +563,21 @@ function uploadSignature() {
     uploadingSignature.value = true;
     const formData = new FormData();
     formData.append('signature', signatureFile.value);
-    router.post(
-        `/dashboard/users/${editingUser.value.id}/signature`,
-        formData,
-        {
-            preserveState: true,
-            onSuccess: () => {
-                signatureFile.value = null;
-                signaturePreview.value = null;
-            },
-            onError: (errors) => {
-                uploadingSignature.value = false;
-                editErrors.value = errors;
-            },
-            onFinish: () => {
-                uploadingSignature.value = false;
-            },
+    formData.append('signature_reason', signatureReason.value.trim());
+    router.post(userSignatureUploadRoute(editingUser.value.id).url, formData, {
+        preserveState: true,
+        onSuccess: () => {
+            clearSignaturePreview();
+            signatureReason.value = '';
         },
-    );
+        onError: (errors) => {
+            uploadingSignature.value = false;
+            editErrors.value = errors;
+        },
+        onFinish: () => {
+            uploadingSignature.value = false;
+        },
+    });
 }
 
 function removeSignature() {
@@ -506,8 +585,12 @@ function removeSignature() {
         return;
     removingSignature.value = true;
     editErrors.value = {};
-    router.delete(`/dashboard/users/${editingUser.value.id}/signature`, {
+    router.delete(userSignatureDeleteRoute(editingUser.value.id).url, {
+        data: { signature_reason: signatureReason.value.trim() },
         preserveState: true,
+        onSuccess: () => {
+            signatureReason.value = '';
+        },
         onError: (errors) => {
             removingSignature.value = false;
             editErrors.value = errors;
@@ -522,13 +605,24 @@ function toggleProject(id: number) {
     const idx = editForm.project_ids.indexOf(id);
     if (idx > -1) {
         editForm.project_ids.splice(idx, 1);
-        // Remove departments that belong to the removed project
-        editForm.department_ids = editForm.department_ids.filter((dId) => {
-            const dept = props.departments.find((d) => d.id === dId);
-            return dept && dept.project_id !== id;
+        const removed = editForm.department_ids.filter((departmentId) => {
+            const dept = props.departments.find((d) => d.id === departmentId);
+            const projectId = dept
+                ? dept.project_id
+                : editingUser.value?.department_project_ids?.[departmentId];
+            return projectId === id;
         });
+        removedProjectDepartments.set(id, removed);
+        editForm.department_ids = editForm.department_ids.filter(
+            (departmentId) => !removed.includes(departmentId),
+        );
     } else {
         editForm.project_ids.push(id);
+        const removed = removedProjectDepartments.get(id) ?? [];
+        editForm.department_ids = [
+            ...new Set([...editForm.department_ids, ...removed]),
+        ];
+        removedProjectDepartments.delete(id);
     }
 }
 
@@ -556,6 +650,20 @@ function toggleDepartment(id: number) {
                     </ActionButton>
                 </template>
             </PageHeader>
+
+            <div
+                v-if="telegramBlockedCount > 0"
+                class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-700/25 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-400/30 dark:bg-amber-950 dark:text-amber-100"
+            >
+                <p>Заблокировали бота в Telegram: {{ telegramBlockedCount }}</p>
+                <Button
+                    variant="outline"
+                    class="min-h-11"
+                    :disabled="listLoading"
+                    @click="showTelegramBlocked"
+                    >Показать пользователей</Button
+                >
+            </div>
 
             <!-- Filters -->
             <Card class="gap-0 py-3 shadow-none">
@@ -672,6 +780,9 @@ function toggleDepartment(id: number) {
                                         <SelectItem value="0"
                                             >Деактивированные</SelectItem
                                         >
+                                        <SelectItem value="telegram_blocked"
+                                            >Бот заблокирован</SelectItem
+                                        >
                                     </SelectContent>
                                 </Select>
                             </div>
@@ -732,6 +843,31 @@ function toggleDepartment(id: number) {
                             class="inline-flex min-h-7 items-center text-amber-700 dark:text-amber-400"
                             >Аккаунт деактивирован</span
                         >
+                        <div
+                            v-if="user.telegram_bot_blocked_at"
+                            class="w-full space-y-1 text-sm text-amber-800 dark:text-amber-300"
+                        >
+                            <p>
+                                Telegram подтвердил блокировку бота
+                                <time :datetime="user.telegram_bot_blocked_at">
+                                    {{
+                                        telegramBlockedDate.format(
+                                            new Date(
+                                                user.telegram_bot_blocked_at,
+                                            ),
+                                        )
+                                    }}
+                                </time>
+                            </p>
+                            <Button
+                                v-if="user.can_manage_activation"
+                                :id="`user-telegram-action-${user.id}`"
+                                variant="outline"
+                                class="min-h-11 max-w-full whitespace-normal"
+                                @click="confirmActivation(user, true)"
+                                >Рассмотреть деактивацию</Button
+                            >
+                        </div>
                     </template>
                     <template #details>
                         <p>
@@ -861,21 +997,7 @@ function toggleDepartment(id: number) {
             >
 
             <!-- Pagination -->
-            <div v-if="users.last_page > 1" class="flex justify-center gap-1">
-                <template v-for="link in users.links" :key="link.label">
-                    <a
-                        v-if="link.url"
-                        :href="link.url"
-                        :class="
-                            link.active
-                                ? 'bg-primary text-primary-foreground'
-                                : 'border border-border bg-card text-muted-foreground hover:bg-accent'
-                        "
-                        class="rounded px-3 py-1.5 text-xs font-medium transition-colors"
-                        v-html="link.label"
-                    />
-                </template>
-            </div>
+            <ListPagination :paginator="users" label="Страницы пользователей" />
         </AppPage>
 
         <Dialog v-model:open="activationDialogOpen">
@@ -894,6 +1016,11 @@ function toggleDepartment(id: number) {
                         }}</DialogTitle>
                         <DialogDescription>
                             <template v-if="activationUser?.is_active">
+                                <template v-if="activationFromTelegram">
+                                    Telegram подтвердил, что пользователь
+                                    заблокировал бота. Если сотруднику ещё нужен
+                                    доступ, свяжитесь с ним перед деактивацией.
+                                </template>
                                 {{ activationUser.full_name }} потеряет доступ к
                                 веб-панели и Telegram-боту. Все заявки,
                                 согласования и документы сохранятся. Доступ
@@ -1060,7 +1187,7 @@ function toggleDepartment(id: number) {
                                 />
                                 <label
                                     :for="'create-proj-' + project.id"
-                                    class="cursor-pointer text-sm select-none"
+                                    class="flex min-h-11 min-w-0 flex-1 cursor-pointer items-center py-2 text-sm break-words select-none"
                                 >
                                     {{ project.name }}
                                 </label>
@@ -1122,14 +1249,14 @@ function toggleDepartment(id: number) {
                                 />
                                 <label
                                     :for="'create-dept-' + dept.id"
-                                    class="cursor-pointer text-xs leading-tight select-none"
+                                    class="flex min-h-11 min-w-0 flex-1 cursor-pointer flex-col justify-center gap-1 py-2 text-sm leading-5 break-words select-none"
                                 >
                                     <span
-                                        class="font-normal text-muted-foreground"
+                                        class="block font-normal text-muted-foreground"
                                         >[{{
                                             dept.project?.name || 'Общий'
                                         }}]</span
-                                    ><br />
+                                    >
                                     {{ dept.name }}
                                 </label>
                             </div>
@@ -1186,6 +1313,21 @@ function toggleDepartment(id: number) {
                     </DialogHeader>
                 </template>
                 <div class="space-y-5">
+                    <FormField
+                        id="edit-user-name"
+                        label="ФИО"
+                        :error="editErrors.full_name"
+                        v-slot="{ attrs }"
+                    >
+                        <Input
+                            v-bind="attrs"
+                            v-model="editForm.full_name"
+                            autocomplete="name"
+                            maxlength="255"
+                            :disabled="editProcessing"
+                            class="min-h-11"
+                        />
+                    </FormField>
                     <div>
                         <Label for="edit-phone" class="mb-1 block"
                             >Телефон для входа</Label
@@ -1217,7 +1359,10 @@ function toggleDepartment(id: number) {
                             class="mb-1 block text-sm font-medium text-foreground"
                             >Роль</label
                         >
-                        <Select v-model="editForm.role">
+                        <Select
+                            v-model="editForm.role"
+                            :disabled="!canChangeEditedRole"
+                        >
                             <SelectTrigger
                                 id="edit-user-role"
                                 :aria-invalid="!!editErrors.role"
@@ -1231,25 +1376,16 @@ function toggleDepartment(id: number) {
                                 <SelectValue placeholder="Выберите роль" />
                             </SelectTrigger>
                             <SelectContent>
-                                <SelectItem value="superadmin"
-                                    >СуперАдмин</SelectItem
+                                <SelectItem
+                                    v-for="role in availableRolesForEdit"
+                                    :key="role.id"
+                                    :value="role.name"
                                 >
-                                <SelectItem value="admin">Админ</SelectItem>
-                                <SelectItem value="supplier"
-                                    >Директор снабжения</SelectItem
-                                >
-                                <SelectItem value="approver"
-                                    >Согласующий</SelectItem
-                                >
-                                <SelectItem value="requester"
-                                    >Заявитель</SelectItem
-                                >
-                                <SelectItem value="accountant"
-                                    >Бухгалтер</SelectItem
-                                >
-                                <SelectItem value="treasurer"
-                                    >Казначей</SelectItem
-                                >
+                                    {{
+                                        roleLabels[role.name]?.label ??
+                                        role.name
+                                    }}
+                                </SelectItem>
                             </SelectContent>
                         </Select>
                         <InputError
@@ -1314,7 +1450,7 @@ function toggleDepartment(id: number) {
                                 />
                                 <label
                                     :for="'edit-proj-' + project.id"
-                                    class="cursor-pointer text-sm select-none"
+                                    class="flex min-h-11 min-w-0 flex-1 cursor-pointer items-center py-2 text-sm break-words select-none"
                                 >
                                     {{ project.name }}
                                 </label>
@@ -1355,16 +1491,28 @@ function toggleDepartment(id: number) {
                             <Building2 class="mr-1 inline h-4 w-4" />
                             Департаменты
                         </Label>
+                        <p role="status" class="sr-only">
+                            {{
+                                departmentRecommendationStatus(editDepartments)
+                            }}
+                        </p>
                         <div
                             class="grid grid-cols-1 gap-2 rounded-lg border p-3 sm:grid-cols-2"
                         >
                             <div
-                                v-for="dept in availableDepartments"
+                                v-for="dept in editDepartments"
                                 :key="dept.id"
-                                class="flex items-center space-x-2"
+                                class="flex items-center gap-2"
                             >
                                 <Checkbox
                                     :id="'edit-dept-' + dept.id"
+                                    class="shrink-0"
+                                    :aria-describedby="
+                                        dept.recommended
+                                            ? 'edit-dept-recommendation-' +
+                                              dept.id
+                                            : undefined
+                                    "
                                     :model-value="
                                         editForm.department_ids.includes(
                                             dept.id,
@@ -1376,22 +1524,36 @@ function toggleDepartment(id: number) {
                                 />
                                 <label
                                     :for="'edit-dept-' + dept.id"
-                                    class="cursor-pointer text-xs leading-tight select-none"
+                                    class="flex min-h-11 min-w-0 flex-1 cursor-pointer flex-col justify-center gap-1 py-2 text-sm leading-5 break-words select-none"
                                 >
                                     <span
-                                        class="font-normal text-muted-foreground"
+                                        class="block font-normal text-muted-foreground"
                                         >[{{
                                             dept.project?.name || 'Общий'
                                         }}]</span
-                                    ><br />
+                                    >
                                     {{ dept.name }}
+                                    <span
+                                        v-if="dept.recommended"
+                                        :id="
+                                            'edit-dept-recommendation-' +
+                                            dept.id
+                                        "
+                                        class="w-fit rounded bg-muted px-1.5 py-0.5 text-xs font-medium text-foreground"
+                                    >
+                                        Рекомендуем
+                                    </span>
                                 </label>
                             </div>
                             <p
-                                v-if="!availableDepartments.length"
-                                class="col-span-2 py-2 text-center text-xs text-muted-foreground"
+                                v-if="!editDepartments.length"
+                                class="col-span-full py-2 text-center text-xs text-muted-foreground"
                             >
-                                Выберите проект для отображения департаментов
+                                {{
+                                    editForm.project_ids.length
+                                        ? 'У выбранных проектов нет доступных департаментов'
+                                        : 'Нет доступных департаментов'
+                                }}
                             </p>
                         </div>
                         <InputError
@@ -1404,6 +1566,25 @@ function toggleDepartment(id: number) {
 
                     <!-- Signature section -->
                     <div>
+                        <div v-if="editingUser?.signature_url" class="mb-2">
+                            <label
+                                for="signature-change-reason"
+                                class="text-sm font-medium"
+                                >Причина замены или удаления чужой
+                                подписи</label
+                            >
+                            <Input
+                                id="signature-change-reason"
+                                v-model="signatureReason"
+                                :maxlength="1000"
+                                class="mt-1"
+                            />
+                            <InputError
+                                :message="editErrors.signature_reason"
+                                class="mt-1"
+                                role="alert"
+                            />
+                        </div>
                         <label
                             for="user-signature-file"
                             class="mb-1 block text-sm font-medium text-foreground"
@@ -1454,10 +1635,7 @@ function toggleDepartment(id: number) {
                                         editProcessing || signatureProcessing
                                     "
                                     class="ml-auto min-h-11 min-w-11"
-                                    @click="
-                                        signatureFile = null;
-                                        signaturePreview = null;
-                                    "
+                                    @click="clearSignaturePreview"
                                 >
                                     <X class="h-4 w-4" />
                                 </Button>

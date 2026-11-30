@@ -1,12 +1,40 @@
 <script setup lang="ts">
-import { Head, Link, router } from '@inertiajs/vue3';
+import { Head, Link, router, usePage } from '@inertiajs/vue3';
 import { ArrowUp, ArrowDown } from 'lucide-vue-next';
-import { ref, computed, watch, onBeforeUnmount, nextTick } from 'vue';
+import {
+    ref,
+    computed,
+    watch,
+    onBeforeUnmount,
+    onMounted,
+    nextTick,
+} from 'vue';
 import ActionButton from '@/components/patterns/ActionButton.vue';
 import AppPage from '@/components/patterns/AppPage.vue';
+import ContentState from '@/components/patterns/ContentState.vue';
+import FormDialog from '@/components/patterns/FormDialog.vue';
 import { Button } from '@/components/ui/button';
+import {
+    Dialog,
+    DialogHeader,
+    DialogTitle,
+    DialogDescription,
+} from '@/components/ui/dialog';
+import { useLeaveGuard } from '@/composables/useLeaveGuard';
 import AppLayout from '@/layouts/AppLayout.vue';
+import { sendJson } from '@/lib/http';
 import { approverLabel } from '@/lib/utils';
+import {
+    preview as managementPreviewRoute,
+    template as managementTemplateRoute,
+} from '@/routes/management-drafts';
+import {
+    index as requestDraftsRoute,
+    removeFile as requestDraftRemoveFileRoute,
+    submit as requestDraftSubmitRoute,
+    update as requestDraftUpdateRoute,
+    upload as requestDraftUploadRoute,
+} from '@/routes/request-drafts';
 const props = defineProps<{
     draft: any;
     files: any[];
@@ -14,6 +42,11 @@ const props = defineProps<{
     signers: Record<string, any[]>;
 }>();
 const payload = ref(JSON.parse(JSON.stringify(props.draft.payload)));
+const backupKey = `management-draft:${usePage().props.auth.user.id}:${props.draft.id}`;
+const backup = ref<{
+    payload: Record<string, unknown>;
+    version: number;
+} | null>(null);
 const version = ref(props.draft.version),
     files = ref(props.files),
     busy = ref(false),
@@ -26,10 +59,16 @@ const pendingAction = ref('');
 const signerSearch = ref('');
 const previewUrl = ref(
     props.draft.preview_version === props.draft.version
-        ? '/management-drafts/' + props.draft.id + '/preview'
+        ? managementPreviewRoute(props.draft.id).url
         : '',
 );
 const confirmed = ref(false);
+const fileTarget = ref<{ id: number; name: string } | null>(null);
+const deleteErrors = computed(() =>
+    Object.fromEntries(
+        errors.value.map((message, index) => [String(index), message]),
+    ),
+);
 const available = computed(
     () => props.signers[String(payload.value.project_id)] || [],
 );
@@ -47,46 +86,49 @@ function signerName(id: number): string {
     );
 }
 watch(errors, async (messages) => {
-    if (!messages.length) return;
+    if (!messages.length || fileTarget.value) return;
     await nextTick();
     errorSummary.value?.focus();
 });
-const base = '/request-drafts/' + props.draft.id;
 let timer: ReturnType<typeof setTimeout>,
     queue = Promise.resolve(),
     completed = false;
-async function api(url: string, method: string, body: any) {
-    const csrf = decodeURIComponent(
-        document.cookie
-            .split('; ')
-            .find((c) => c.startsWith('XSRF-TOKEN='))
-            ?.slice(11) || '',
-    );
-    const form = body instanceof FormData;
-    let response: Response;
+function clearBackup() {
+    backup.value = null;
     try {
-        response = await fetch(url, {
-            method,
-            credentials: 'same-origin',
-            headers: {
-                Accept: 'application/json',
-                'X-XSRF-TOKEN': csrf,
-                ...(form ? {} : { 'Content-Type': 'application/json' }),
-            },
-            body: form ? body : JSON.stringify(body),
-        });
+        sessionStorage.removeItem(backupKey);
+    } catch {}
+}
+function storeBackup() {
+    try {
+        sessionStorage.setItem(
+            backupKey,
+            JSON.stringify({ payload: payload.value, version: version.value }),
+        );
+    } catch {}
+}
+function restoreBackup() {
+    if (!backup.value || busy.value || conflict.value) return;
+    payload.value = backup.value.payload;
+    backup.value = null;
+}
+async function api(url: string, method: string, body: any) {
+    let response: Response;
+    let result: any;
+    try {
+        ({ response, data: result } = await sendJson(url, method, body));
     } catch (error) {
         errors.value = [
             'Нет связи с сервером. Проверьте подключение и повторите сохранение. Введённые данные остаются в форме.',
         ];
         throw error;
     }
-    const result = await response.json().catch(() => {
+    if (result === null) {
         errors.value = [
             'Сервер вернул неожиданный ответ. Повторите сохранение. Введённые данные остаются в форме.',
         ];
         throw new Error('invalid response');
-    });
+    }
     if (!response.ok) {
         if (response.status === 409) conflict.value = true;
         errors.value = result.errors
@@ -104,12 +146,18 @@ async function save() {
             while (dirty.value) {
                 const snapshot = JSON.stringify(payload.value);
                 status.value = 'Сохраняем…';
-                const result = await api(base, 'PUT', {
-                    version: version.value,
-                    payload: JSON.parse(snapshot),
-                });
+                const result = await api(
+                    requestDraftUpdateRoute(props.draft.id).url,
+                    'PUT',
+                    {
+                        version: version.value,
+                        payload: JSON.parse(snapshot),
+                    },
+                );
                 version.value = result.version;
                 dirty.value = snapshot !== JSON.stringify(payload.value);
+                if (dirty.value) storeBackup();
+                else clearBackup();
                 status.value = dirty.value ? 'Есть изменения' : 'Сохранено';
                 errors.value = [];
             }
@@ -120,6 +168,7 @@ watch(
     payload,
     () => {
         dirty.value = true;
+        storeBackup();
         previewUrl.value = '';
         confirmed.value = false;
         clearTimeout(timer);
@@ -152,23 +201,55 @@ async function action(fn: () => Promise<void>, kind = 'save') {
     }
 }
 async function upload(event: Event) {
-    const file = (event.target as HTMLInputElement).files?.[0];
-    if (!file) return;
+    const input = event.target as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file || busy.value || conflict.value) return;
     await action(async () => {
         const data = new FormData();
         data.append('version', String(version.value));
         data.append('file', file);
-        const result = await api(base + '/files', 'POST', data);
+        const result = await api(
+            requestDraftUploadRoute(props.draft.id).url,
+            'POST',
+            data,
+        );
         version.value = result.version;
         files.value = result.files;
-        payload.value.source_file_id = result.files[result.files.length - 1].id;
+        payload.value.source_file_id = result.uploaded_file_id;
         await save();
     }, 'upload');
+}
+function openRemoveFile(file: { id: number; name: string }) {
+    if (busy.value || conflict.value) return;
+    errors.value = [];
+    fileTarget.value = file;
+}
+async function removeFile() {
+    if (!fileTarget.value || busy.value || conflict.value) return;
+    const id = fileTarget.value.id;
+    await action(async () => {
+        const result = await api(
+            requestDraftRemoveFileRoute({ id: props.draft.id, fileId: id }).url,
+            'DELETE',
+            {
+                version: version.value,
+            },
+        );
+        version.value = result.version;
+        files.value = result.files;
+        if (Number(payload.value.source_file_id) === id)
+            payload.value.source_file_id = '';
+        previewUrl.value = '';
+        confirmed.value = false;
+        await save();
+        fileTarget.value = null;
+    }, 'delete');
 }
 async function preview() {
     await action(async () => {
         const result = await api(
-            '/management-drafts/' + props.draft.id + '/preview',
+            managementPreviewRoute(props.draft.id).url,
             'POST',
             { version: version.value },
         );
@@ -179,10 +260,15 @@ async function preview() {
 async function submit() {
     if (!confirmed.value || !previewUrl.value) return;
     await action(async () => {
-        const result = await api(base + '/submit', 'POST', {
-            version: version.value,
-        });
+        const result = await api(
+            requestDraftSubmitRoute(props.draft.id).url,
+            'POST',
+            {
+                version: version.value,
+            },
+        );
         completed = true;
+        clearBackup();
         router.visit(result.url);
     }, 'submit');
 }
@@ -192,26 +278,27 @@ function move(index: number, delta: number) {
     if (target >= 0 && target < ids.length)
         [ids[index], ids[target]] = [ids[target], ids[index]];
 }
-const leave = (e: BeforeUnloadEvent) => {
-    if (dirty.value && !completed) {
-        e.preventDefault();
-        e.returnValue = '';
-    }
-};
-window.addEventListener('beforeunload', leave);
-const removeGuard = router.on('before', (e) => {
-    if (
-        dirty.value &&
-        !completed &&
-        !window.confirm('Есть несохранённые изменения. Уйти?')
-    )
-        e.preventDefault();
+const leaveQuestion = () =>
+    completed || !(dirty.value || pendingAction.value === 'submit')
+        ? null
+        : pendingAction.value === 'submit'
+          ? 'Документ ещё отправляется. Уйти со страницы?'
+          : 'Есть несохранённые изменения. Уйти?';
+useLeaveGuard(leaveQuestion);
+onMounted(() => {
+    try {
+        const saved = JSON.parse(sessionStorage.getItem(backupKey) ?? 'null');
+        if (
+            saved?.payload?.type === 'management_document' &&
+            Array.isArray(saved.payload.approvers) &&
+            Number.isInteger(saved.version) &&
+            JSON.stringify(saved.payload) !== JSON.stringify(payload.value)
+        ) {
+            backup.value = saved;
+        }
+    } catch {}
 });
-onBeforeUnmount(() => {
-    clearTimeout(timer);
-    window.removeEventListener('beforeunload', leave);
-    removeGuard();
-});
+onBeforeUnmount(() => clearTimeout(timer));
 </script>
 <template>
     <Head title="Черновик документа" /><AppLayout
@@ -224,6 +311,30 @@ onBeforeUnmount(() => {
                 Черновик сохраняется автоматически. Изменение любого поля
                 требует нового предпросмотра.
             </p>
+            <ContentState v-if="backup" kind="error" layout="notice">
+                <p>В этой вкладке остались несохранённые поля черновика.</p>
+                <p v-if="backup.version !== version">
+                    Серверная версия изменилась. Восстановление заменит значения
+                    текущей формы.
+                </p>
+                <template #actions>
+                    <Button
+                        type="button"
+                        :disabled="busy || conflict"
+                        @click="restoreBackup"
+                    >
+                        Восстановить поля
+                    </Button>
+                    <Button
+                        type="button"
+                        variant="outline"
+                        :disabled="busy"
+                        @click="clearBackup"
+                    >
+                        Удалить локальную копию
+                    </Button>
+                </template>
+            </ContentState>
             <div
                 v-if="errors.length"
                 ref="errorSummary"
@@ -301,8 +412,10 @@ onBeforeUnmount(() => {
                 <section class="space-y-3 rounded-xl border p-5">
                     <h2 class="font-semibold">Исходный документ</h2>
                     <a
-                        :href="'/management-templates/' + payload.document_kind"
-                        class="inline-block underline"
+                        :href="
+                            managementTemplateRoute(payload.document_kind).url
+                        "
+                        class="inline-flex min-h-11 items-center underline"
                         >Скачать шаблон Word</a
                     >
                     <p class="text-sm">
@@ -317,6 +430,7 @@ onBeforeUnmount(() => {
                     <input
                         id="management-source"
                         type="file"
+                        :disabled="files.length >= 20"
                         accept=".docx"
                         class="block w-full min-w-0 text-sm file:mr-3 file:min-h-11 file:rounded-md file:border file:px-3"
                         @change="upload"
@@ -337,6 +451,44 @@ onBeforeUnmount(() => {
                             </option>
                         </select></label
                     >
+                </section>
+                <section class="space-y-3 rounded-xl border p-5">
+                    <h2 class="font-semibold">Загруженные файлы</h2>
+                    <p role="status" class="text-sm text-muted-foreground">
+                        Загружено файлов: {{ files.length }} из 20. Чтобы
+                        освободить место, удалите ненужную загрузку ниже.
+                    </p>
+                    <ul
+                        v-if="files.length"
+                        class="space-y-2"
+                        aria-label="Загруженные файлы документа"
+                    >
+                        <li
+                            v-for="file in files"
+                            :key="file.id"
+                            class="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded border p-3"
+                        >
+                            <span class="min-w-0 break-words"
+                                >{{ file.name
+                                }}<span
+                                    v-if="
+                                        Number(payload.source_file_id) ===
+                                        file.id
+                                    "
+                                    class="ml-2 text-sm text-muted-foreground"
+                                    >Выбранный исходник</span
+                                ></span
+                            >
+                            <Button
+                                type="button"
+                                variant="outline"
+                                :aria-label="`Удалить файл ${file.name}`"
+                                class="min-h-11"
+                                @click="openRemoveFile(file)"
+                                >Удалить файл</Button
+                            >
+                        </li>
+                    </ul>
                 </section>
                 <section class="space-y-3 rounded-xl border p-5">
                     <h2 class="font-semibold">
@@ -427,7 +579,10 @@ onBeforeUnmount(() => {
                     Сформировать предпросмотр
                 </ActionButton>
                 <section v-if="previewUrl" class="space-y-4">
-                    <a :href="previewUrl" target="_blank" class="underline"
+                    <a
+                        :href="previewUrl"
+                        target="_blank"
+                        class="inline-flex min-h-11 items-center underline"
                         >Открыть PDF в новой вкладке</a
                     ><iframe
                         :src="previewUrl"
@@ -448,7 +603,54 @@ onBeforeUnmount(() => {
                     </ActionButton>
                 </section>
             </fieldset>
-            <Link href="/request-drafts" class="inline-block underline"
+            <Dialog
+                :open="fileTarget !== null"
+                @update:open="!busy && !$event && (fileTarget = null)"
+            >
+                <FormDialog
+                    :errors="deleteErrors"
+                    summary-id="management-file-errors"
+                    @escape-key-down="busy && $event.preventDefault()"
+                    @interact-outside="busy && $event.preventDefault()"
+                >
+                    <template #header
+                        ><DialogHeader>
+                            <DialogTitle>Удалить загруженный файл?</DialogTitle>
+                            <DialogDescription class="break-words"
+                                >{{ fileTarget?.name }}. Файл будет удалён из
+                                этого черновика. После удаления потребуется
+                                новый предпросмотр.</DialogDescription
+                            >
+                        </DialogHeader></template
+                    >
+                    <p
+                        v-if="Number(payload.source_file_id) === fileTarget?.id"
+                        class="text-sm"
+                    >
+                        Это выбранный исходник. После удаления выберите другой
+                        DOCX или загрузите новый.
+                    </p>
+                    <template #actions>
+                        <Button
+                            variant="outline"
+                            :disabled="busy"
+                            @click="fileTarget = null"
+                            >Отмена</Button
+                        >
+                        <ActionButton
+                            variant="destructive"
+                            :busy="pendingAction === 'delete'"
+                            :disabled="busy || conflict"
+                            busy-label="Удаляем…"
+                            @click="removeFile"
+                            >Удалить файл</ActionButton
+                        >
+                    </template>
+                </FormDialog>
+            </Dialog>
+            <Link
+                :href="requestDraftsRoute().url"
+                class="inline-flex min-h-11 items-center underline"
                 >К черновикам</Link
             >
         </AppPage></AppLayout

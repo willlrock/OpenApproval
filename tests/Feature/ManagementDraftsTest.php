@@ -32,6 +32,20 @@ beforeEach(function () {
     });
     app()->instance(ManagementDocumentService::class, $service);
 });
+test('the website tells an author when the uploaded file is not a filled template, like the bot', function (bool $template) {
+    $service = Mockery::mock(ManagementDocumentService::class)->makePartial();
+    $service->shouldReceive('createPreview')->andThrow($template
+        ? new \App\Exceptions\InvalidManagementTemplate('В шаблоне остались незаполненные поля.')
+        : new RuntimeException('converter unavailable'));
+    app()->instance(ManagementDocumentService::class, $service);
+
+    $message = $this->postJson(route('management-drafts.preview', $this->draft->id), ['version' => 1])
+        ->assertUnprocessable()->json('errors.preview.0');
+
+    expect($message)->toContain($template ? 'незаполненные синие поля' : 'Не удалось преобразовать DOCX')
+        ->and($this->draft->fresh()->management_preview_path)->toBeNull();
+})->with([true, false]);
+
 test('management drafts require a current preview and submit idempotently with frozen signature', function () {
     $d = $this->draft;
     $this->get(route('request-drafts.edit', $d->id))->assertOk();
@@ -61,4 +75,46 @@ test('management source preview and submission recheck ownership project and sig
     $this->author->projects()->detach();
     $this->postJson(route('request-drafts.submit', $d->id), ['version' => 1])->assertUnprocessable();
     expect(ApprovalRequest::count())->toBe(0);
+});
+
+test('replacing and discarding management previews cleans up unreferenced files', function () {
+    $oldPath = 'management_documents/previous.pdf';
+    Storage::disk('local')->put($oldPath, '%PDF old preview');
+    $this->draft->update(['management_preview_path' => $oldPath, 'preview_version' => 1]);
+
+    $this->postJson(route('management-drafts.preview', $this->draft->id), ['version' => 1])->assertOk();
+    Storage::disk('local')->assertMissing($oldPath);
+    $newPath = $this->draft->fresh()->management_preview_path;
+    Storage::disk('local')->assertExists($newPath);
+
+    $this->delete(route('request-drafts.destroy', $this->draft->id), ['version' => 1])->assertRedirect();
+    Storage::disk('local')->assertMissing($newPath);
+});
+
+test('document preview conversion failure leaves the draft editable', function () {
+    $service = Mockery::mock(ManagementDocumentService::class)->makePartial();
+    $service->shouldReceive('createPreview')->once()->andThrow(new RuntimeException('Converter unavailable'));
+    app()->instance(ManagementDocumentService::class, $service);
+    $this->postJson(route('management-drafts.preview', $this->draft->id), ['version' => 1])->assertUnprocessable()->assertJsonValidationErrors('preview');
+    expect($this->draft->fresh()->submitted_request_id)->toBeNull();
+});
+test('document preview refuses missing applicant signatures foreign signers and unknown sources', function (string $case) {
+    if ($case === 'signature') {
+        Storage::disk('local')->delete($this->author->signature_path);
+    }
+    if ($case === 'signer') {
+        $this->signer->projects()->detach();
+    }
+    if ($case === 'source') {
+        $payload = $this->draft->payload;
+        $payload['source_file_id'] = 999999;
+        $this->draft->update(['payload' => $payload]);
+    }
+    $this->postJson(route('management-drafts.preview', $this->draft->id), ['version' => 1])->assertUnprocessable();
+    expect($this->draft->fresh()->submitted_request_id)->toBeNull();
+})->with(['signature', 'signer', 'source']);
+test('editing a submitted management draft redirects to its immutable request', function () {
+    $this->postJson(route('management-drafts.preview', $this->draft->id), ['version' => 1])->assertOk();
+    $this->postJson(route('request-drafts.submit', $this->draft->id), ['version' => 1])->assertOk();
+    $this->get(route('request-drafts.edit', $this->draft->id))->assertRedirect(route('requests.detail', $this->draft->fresh()->submitted_request_id));
 });

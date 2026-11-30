@@ -9,23 +9,22 @@ import {
     Upload,
     MoreHorizontal,
 } from 'lucide-vue-next';
-import { computed, ref, onBeforeUnmount } from 'vue';
+import { computed, ref, onBeforeUnmount, nextTick, watch } from 'vue';
 import ActionButton from '@/components/patterns/ActionButton.vue';
 import AppPage from '@/components/patterns/AppPage.vue';
 import ContentState from '@/components/patterns/ContentState.vue';
 import FormDialog from '@/components/patterns/FormDialog.vue';
 import FormField from '@/components/patterns/FormField.vue';
+import ListPagination from '@/components/patterns/ListPagination.vue';
 import PageHeader from '@/components/patterns/PageHeader.vue';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import {
     Dialog,
-    DialogContent,
     DialogHeader,
     DialogTitle,
     DialogDescription,
-    DialogFooter,
 } from '@/components/ui/dialog';
 import {
     DropdownMenu,
@@ -38,6 +37,14 @@ import { Label } from '@/components/ui/label';
 import { useListFeedback } from '@/composables/useListFeedback';
 import AppLayout from '@/layouts/AppLayout.vue';
 import { formatCount } from '@/lib/formatCount';
+import { sendJson } from '@/lib/http';
+import { suppliers as suppliersRoute } from '@/routes';
+import {
+    destroy as supplierDestroyRoute,
+    importConfirm as supplierImportConfirmRoute,
+    importMethod as supplierImportRoute,
+    update as supplierUpdateRoute,
+} from '@/routes/suppliers';
 import type { BreadcrumbItem } from '@/types';
 
 interface Supplier {
@@ -62,8 +69,7 @@ const props = defineProps<{
 }>();
 
 const breadcrumbs: BreadcrumbItem[] = [
-    { title: 'Обзор', href: '/dashboard' },
-    { title: 'Поставщики', href: '/dashboard/suppliers' },
+    { title: 'Поставщики', href: suppliersRoute().url },
 ];
 
 const page = usePage();
@@ -76,7 +82,7 @@ const search = ref(props.filters.search ?? '');
 let searchTimeout: ReturnType<typeof setTimeout>;
 onBeforeUnmount(() => clearTimeout(searchTimeout));
 const { loading: listLoading, error: listError } = useListFeedback(
-    '/dashboard/suppliers',
+    suppliersRoute().url,
 );
 const rowError = ref('');
 
@@ -93,7 +99,7 @@ function resetSearch() {
 function applyFilters() {
     clearTimeout(searchTimeout);
     router.get(
-        '/dashboard/suppliers',
+        suppliersRoute().url,
         { search: search.value || undefined },
         { preserveState: true, preserveScroll: true, replace: true },
     );
@@ -131,13 +137,13 @@ function openEdit(s: Supplier) {
 function save() {
     if (form.processing) return;
     if (editingId.value) {
-        form.put(`/dashboard/suppliers/${editingId.value}`, {
+        form.put(supplierUpdateRoute(editingId.value).url, {
             onSuccess: () => {
                 dialog.value = false;
             },
         });
     } else {
-        form.post('/dashboard/suppliers', {
+        form.post(suppliersRoute().url, {
             onSuccess: () => {
                 dialog.value = false;
             },
@@ -175,7 +181,7 @@ function remove() {
     deleteProcessing.value = true;
     deleteErrors.value = {};
     rowError.value = '';
-    router.delete(`/dashboard/suppliers/${deleteTarget.value.id}`, {
+    router.delete(supplierDestroyRoute(deleteTarget.value.id).url, {
         preserveState: true,
         preserveScroll: true,
         onSuccess: () => {
@@ -192,28 +198,91 @@ function remove() {
     });
 }
 
-// Excel import
+// File validation and preview are read-only; confirmation applies the accepted rows.
 const importDialog = ref(false);
-const importForm = useForm({
-    file: null as File | null,
+const importForm = useForm({ file: null as File | null });
+type ImportSummary = {
+    imported?: number;
+    add_count?: number;
+    skip_count: number;
+    skipped: { row: number; reason: string }[];
+    token?: string;
+    examples?: { name: string }[];
+    total?: number;
+};
+const importBusy = ref(false);
+const importPreview = ref<ImportSummary | null>(null);
+const importResult = ref<ImportSummary | null>(null);
+watch(importDialog, (open) => {
+    if (open) {
+        importForm.reset();
+        importForm.clearErrors();
+        importPreview.value = null;
+        importResult.value = null;
+    }
 });
-
-function onImportFileChange(e: Event) {
-    const input = e.target as HTMLInputElement;
-    if (input.files?.length) {
-        importForm.file = input.files[0];
+function onImportFileChange(event: Event) {
+    importForm.file = (event.target as HTMLInputElement).files?.[0] ?? null;
+    importPreview.value = null;
+    importResult.value = null;
+    importForm.clearErrors();
+}
+async function importApi(path: string, body: FormData | { token: string }) {
+    const { response, data: parsed } = await sendJson(path, 'POST', body);
+    const data = parsed ?? {};
+    if (!response.ok || response.redirected)
+        throw new Error(
+            data.errors?.file?.join(' ') ||
+                data.message ||
+                'Не удалось выполнить импорт. Проверьте соединение и повторите.',
+        );
+    return data as ImportSummary;
+}
+async function submitImport() {
+    if (!importForm.file || importBusy.value) return;
+    importBusy.value = true;
+    importForm.clearErrors();
+    try {
+        const data = new FormData();
+        data.append('file', importForm.file);
+        importPreview.value = await importApi(supplierImportRoute().url, data);
+        await nextTick();
+        document.getElementById('supplier-import-preview')?.focus();
+    } catch (error) {
+        importForm.setError(
+            'file',
+            error instanceof Error
+                ? error.message
+                : 'Не удалось прочитать файл.',
+        );
+        await nextTick();
+        document.getElementById('supplier-import-file')?.focus();
+    } finally {
+        importBusy.value = false;
     }
 }
-
-function submitImport() {
-    if (!importForm.file) return;
-    importForm.post('/dashboard/suppliers/import', {
-        forceFormData: true,
-        onSuccess: () => {
-            importDialog.value = false;
-            importForm.reset();
-        },
-    });
+async function confirmImport() {
+    if (!importPreview.value?.token || importBusy.value || importResult.value)
+        return;
+    importBusy.value = true;
+    importForm.clearErrors();
+    try {
+        importResult.value = await importApi(supplierImportConfirmRoute().url, {
+            token: importPreview.value.token,
+        });
+        router.reload({ only: ['suppliers'] });
+        await nextTick();
+        document.getElementById('supplier-import-result')?.focus();
+    } catch (error) {
+        importForm.setError(
+            'file',
+            error instanceof Error
+                ? error.message
+                : 'Не удалось сохранить импорт.',
+        );
+    } finally {
+        importBusy.value = false;
+    }
 }
 </script>
 
@@ -321,7 +390,7 @@ function submitImport() {
             <Card>
                 <CardContent class="p-0">
                     <div class="overflow-x-auto">
-                        <table class="w-full text-sm">
+                        <table class="w-full text-sm" aria-label="Поставщики">
                             <thead class="border-b border-border bg-muted/50">
                                 <tr>
                                     <th
@@ -485,37 +554,19 @@ function submitImport() {
                     </div>
 
                     <!-- Pagination -->
-                    <div
-                        v-if="suppliers.last_page > 1"
-                        class="flex justify-center gap-1 border-t border-border p-4"
-                    >
-                        <template
-                            v-for="link in suppliers.links"
-                            :key="link.label"
-                        >
-                            <a
-                                v-if="link.url"
-                                :href="link.url"
-                                class="rounded border px-3 py-1 text-sm"
-                                :class="
-                                    link.active
-                                        ? 'border-primary bg-primary text-primary-foreground'
-                                        : 'border-border hover:bg-muted'
-                                "
-                                v-html="link.label"
-                            />
-                            <span
-                                v-else
-                                class="px-3 py-1 text-sm text-muted-foreground"
-                                v-html="link.label"
-                            />
-                        </template>
-                    </div>
+                    <ListPagination
+                        :paginator="suppliers"
+                        label="Страницы поставщиков"
+                        class="border-t border-border p-4"
+                    />
                 </CardContent>
             </Card>
         </AppPage>
 
-        <Dialog v-model:open="deleteDialogOpen">
+        <Dialog
+            :open="deleteDialogOpen"
+            @update:open="!deleteProcessing && (deleteDialogOpen = $event)"
+        >
             <FormDialog
                 :errors="deleteErrors"
                 @close-auto-focus="restoreDeleteFocus"
@@ -532,7 +583,10 @@ function submitImport() {
                     ></template
                 >
                 <template #actions
-                    ><Button variant="outline" @click="deleteDialogOpen = false"
+                    ><Button
+                        variant="outline"
+                        :disabled="deleteProcessing"
+                        @click="deleteDialogOpen = false"
                         >Отмена</Button
                     ><ActionButton
                         variant="destructive"
@@ -546,7 +600,10 @@ function submitImport() {
         </Dialog>
 
         <!-- Create/Edit Dialog -->
-        <Dialog :open="dialog" @update:open="dialog = $event">
+        <Dialog
+            :open="dialog"
+            @update:open="!form.processing && (dialog = $event)"
+        >
             <FormDialog :errors="form.errors">
                 <template #header
                     ><DialogHeader>
@@ -574,6 +631,7 @@ function submitImport() {
                     >
                         <Input
                             v-model="form.name"
+                            :disabled="form.processing"
                             v-bind="attrs"
                             name="name"
                             placeholder="ООО Пример"
@@ -587,6 +645,7 @@ function submitImport() {
                     >
                         <Input
                             v-model="form.inn"
+                            :disabled="form.processing"
                             v-bind="attrs"
                             name="inn"
                             placeholder="123456789"
@@ -600,6 +659,7 @@ function submitImport() {
                     >
                         <Input
                             v-model="form.description"
+                            :disabled="form.processing"
                             v-bind="attrs"
                             name="description"
                             placeholder="Краткое описание..."
@@ -609,6 +669,7 @@ function submitImport() {
                         <input
                             type="checkbox"
                             v-model="form.is_active"
+                            :disabled="form.processing"
                             id="is_active"
                         />
                         <Label for="is_active">Активен</Label>
@@ -633,63 +694,127 @@ function submitImport() {
             </FormDialog>
         </Dialog>
 
-        <!-- Import Excel Dialog -->
-        <Dialog :open="importDialog" @update:open="importDialog = $event">
-            <DialogContent>
-                <DialogHeader>
-                    <DialogTitle>Импорт поставщиков из Excel</DialogTitle>
-                </DialogHeader>
-                <div class="space-y-4">
-                    <p class="text-sm text-muted-foreground">
-                        Загрузите файл Excel (.xlsx, .xls, .csv) с поставщиками.
-                        Первая строка должна содержать заголовки столбцов.
+        <Dialog
+            :open="importDialog"
+            @update:open="!importBusy && (importDialog = $event)"
+        >
+            <FormDialog
+                :errors="importForm.errors"
+                summary-id="supplier-import-errors"
+            >
+                <template #header
+                    ><DialogHeader
+                        ><DialogTitle>Импорт поставщиков из таблицы</DialogTitle
+                        ><DialogDescription
+                            >Сначала проверим файл. Записи появятся в
+                            справочнике после подтверждения.</DialogDescription
+                        ></DialogHeader
+                    ></template
+                >
+                <p class="text-sm text-muted-foreground">
+                    До 1000 строк, файл до 5 МБ: XLSX, XLS или CSV (запятая,
+                    точка с запятой, табуляция). Заголовки: name / название, inn
+                    / ИНН, description / описание. ИНН храните как текст, чтобы
+                    сохранить ведущие нули.
+                </p>
+                <FormField
+                    id="supplier-import-file"
+                    label="Файл таблицы"
+                    :error="importForm.errors.file"
+                    v-slot="{ attrs }"
+                >
+                    <input
+                        v-bind="attrs"
+                        type="file"
+                        accept=".xlsx,.xls,.csv"
+                        :disabled="importBusy"
+                        class="block max-w-full text-sm"
+                        @change="onImportFileChange"
+                    />
+                </FormField>
+                <div
+                    v-if="importPreview && !importResult"
+                    id="supplier-import-preview"
+                    tabindex="-1"
+                    class="space-y-3 text-sm"
+                >
+                    <p class="font-medium">
+                        Добавится: {{ importPreview.add_count }} · Пропущено:
+                        {{ importPreview.skip_count }} · Всего:
+                        {{ importPreview.total }}
                     </p>
-                    <div
-                        class="space-y-1 rounded-lg bg-muted p-3 text-xs text-muted-foreground"
-                    >
-                        <p><b>Обязательные столбцы:</b></p>
-                        <p>
-                            - <code>name</code> (или <code>название</code> /
-                            <code>наименование</code>) — название поставщика
-                        </p>
-                        <p>
-                            - <code>inn</code> (или <code>инн</code>) — ИНН
-                            поставщика
-                        </p>
-                        <p>
-                            - <code>description</code> (или
-                            <code>описание</code>) — описание
-                        </p>
-                    </div>
-                    <div>
-                        <Label>Файл Excel</Label>
-                        <input
-                            type="file"
-                            accept=".xlsx,.xls,.csv"
-                            class="mt-1 block w-full text-sm text-foreground file:mr-4 file:rounded file:border-0 file:bg-primary file:px-4 file:py-2 file:text-sm file:font-semibold file:text-primary-foreground hover:file:bg-primary/90"
-                            @change="onImportFileChange"
-                        />
-                        <p
-                            v-if="importForm.errors.file"
-                            class="mt-1 text-xs text-red-500"
+                    <ul class="space-y-1">
+                        <li
+                            v-for="(row, index) in importPreview.examples"
+                            :key="index"
+                            class="break-words"
                         >
-                            {{ importForm.errors.file }}
-                        </p>
-                    </div>
+                            {{ row.name }}
+                        </li>
+                    </ul>
+                    <p v-if="(importPreview.add_count ?? 0) > 20">
+                        Показаны первые 20 новых поставщиков.
+                    </p>
+                    <ul class="space-y-1 text-muted-foreground">
+                        <li
+                            v-for="(row, index) in importPreview.skipped"
+                            :key="index"
+                            class="break-words"
+                        >
+                            Строка {{ row.row }}: {{ row.reason }}
+                        </li>
+                    </ul>
+                    <p v-if="importPreview.skip_count > 100">
+                        Показаны первые 100 причин пропуска.
+                    </p>
                 </div>
-                <DialogFooter class="mt-4">
-                    <Button variant="outline" @click="importDialog = false"
-                        >Отмена</Button
-                    >
+                <div
+                    v-if="importResult"
+                    id="supplier-import-result"
+                    tabindex="-1"
+                    class="space-y-3 text-sm"
+                    role="status"
+                >
+                    <p class="font-medium">
+                        Импортировано: {{ importResult.imported }} · Пропущено:
+                        {{ importResult.skip_count }}
+                    </p>
+                    <ul class="space-y-1 text-muted-foreground">
+                        <li
+                            v-for="(row, index) in importResult.skipped"
+                            :key="index"
+                            class="break-words"
+                        >
+                            Строка {{ row.row }}: {{ row.reason }}
+                        </li>
+                    </ul>
+                </div>
+                <template #actions>
                     <Button
-                        @click="submitImport"
-                        :disabled="importForm.processing || !importForm.file"
+                        variant="outline"
+                        :disabled="importBusy"
+                        @click="importDialog = false"
+                        >{{ importResult ? 'Закрыть' : 'Отмена' }}</Button
                     >
-                        <Upload class="mr-2 h-4 w-4" />
-                        Импортировать
-                    </Button>
-                </DialogFooter>
-            </DialogContent>
+                    <ActionButton
+                        v-if="!importPreview"
+                        :busy="importBusy"
+                        busy-label="Проверяем…"
+                        :disabled="!importForm.file"
+                        @click="submitImport"
+                        >Проверить файл</ActionButton
+                    >
+                    <ActionButton
+                        v-else-if="!importResult"
+                        :busy="importBusy"
+                        busy-label="Импортируем…"
+                        :disabled="!importPreview.add_count"
+                        @click="confirmImport"
+                        >Импортировать
+                        {{ importPreview.add_count }}</ActionButton
+                    >
+                </template>
+            </FormDialog>
         </Dialog>
     </AppLayout>
 </template>

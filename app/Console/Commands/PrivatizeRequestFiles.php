@@ -37,7 +37,7 @@ class PrivatizeRequestFiles extends Command
         // Existing protocols stay untouched. Freeze the currently available legacy
         // signatures once so later payment updates cannot substitute a new image.
         \App\Models\RequestApproval::where('status', 'approved')->whereNull('signature_snapshot_path')
-            ->whereHas('approvalRequest', fn ($q) => $q->withTrashed()->where('type', '!=', 'management_document'))
+            ->whereHas('approvalRequest', fn ($q) => $q->withoutGlobalScope(\Illuminate\Database\Eloquent\SoftDeletingScope::class)->where('type', '!=', 'management_document'))
             ->with('approver')->chunkById(100, function ($approvals) {
                 foreach ($approvals as $approval) {
                     $signature = $approval->approver?->signature_path;

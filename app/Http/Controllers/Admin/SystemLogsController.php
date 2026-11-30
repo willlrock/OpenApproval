@@ -21,9 +21,12 @@ class SystemLogsController extends Controller
             $secrets[] = $connection['password'] ?? null;
         }
 
-        return Inertia::render('Dashboard/SystemLogs', [
+        $response = Inertia::render('Dashboard/SystemLogs', [
             ...$reader->readConfigured(config('logging'), $filters, $secrets),
             'filters' => $filters,
-        ])->toResponse($request)->header('Cache-Control', 'no-store, private');
+        ])->toResponse($request);
+        $response->headers->set('Cache-Control', 'no-store, private');
+
+        return $response;
     }
 }

@@ -164,7 +164,7 @@ test('cleanup preserves existing document snapshots and their hashes', function 
     $user = legacySigner();
     $request = \App\Models\ApprovalRequest::create([
         'project_id' => makeProject()->id, 'applicant_id' => $user->id,
-        'type' => 'expense', 'name' => 'Old request', 'status' => 'pending_approval',
+        'type' => 'approval', 'name' => 'Old request', 'status' => 'pending_approval',
     ]);
     app(ManagementDocumentService::class)->captureApplicantSignature($request);
     $snapshot = $request->fresh()->applicant_signature_snapshot_path;

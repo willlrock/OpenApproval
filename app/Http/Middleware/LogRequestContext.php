@@ -13,6 +13,7 @@ class LogRequestContext
 {
     public function handle(Request $request, Closure $next): Response
     {
+        app(\App\Services\RuntimeLoggingSettings::class)->apply();
         Context::flush();
         if ($request->is('tracker', 'tracker/*')) {
             return $next($request);

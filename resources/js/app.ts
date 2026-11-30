@@ -11,7 +11,7 @@ const configuredName = import.meta.env.VITE_APP_NAME;
 const appName =
     configuredName && configuredName !== 'Laravel'
         ? configuredName
-        : 'TEG Approval Bot';
+        : 'OpenApproval';
 
 installAssetLoadRecovery();
 

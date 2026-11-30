@@ -28,6 +28,18 @@ export interface RequestTranche {
     payment_proof: string | null;
     payment_proof_url: string | null;
     can_manage: boolean;
+    state_token: string;
+    cash_handover: {
+        recipient_name: string;
+        prepared_at: string | null;
+        prepared_by?: string;
+        pickup_note?: string;
+        confirmation?: 'recipient' | 'manual';
+        closed_by?: string;
+        manual_reason?: string | null;
+        disputed_at: string | null;
+        action_token?: string;
+    } | null;
     deadline_history: {
         previous_date: string | null;
         promised_date: string | null;
@@ -58,11 +70,15 @@ export interface RequestDetailData {
     document_number: string | null;
     effective_date_label: string | null;
     pdf_url: string | null;
+    protocol_updating?: boolean;
+    past_date_confirmation?: boolean;
     document_preview_url: string | null;
     deadline_date: string | null;
     deadline_date_iso: string | null;
     deadline_from_supplier: string | null;
     factual_delivery_date: string | null;
+    delivery_recorded_by: string | null;
+    delivery_recorded_at: string | null;
     created_at: string;
     updated_at: string;
     expected_approval_level: number | null;
@@ -70,12 +86,14 @@ export interface RequestDetailData {
     source_id: number | null;
     can_approve: boolean;
     can_request_changes: boolean;
+    can_add_approver: boolean;
     can_delete: boolean;
     can_copy: boolean;
     can_revise: boolean;
     can_recover_route: boolean;
     route_unavailable: { id: number; name: string }[];
     can_manage_supply: boolean;
+    can_record_delivery: boolean;
     can_manage_payments: boolean;
     can_attach_supplier: boolean;
     project: { id: number; name: string } | null;

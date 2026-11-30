@@ -6,6 +6,12 @@ import PageHeader from '@/components/patterns/PageHeader.vue';
 import RequestStatusBadge from '@/components/patterns/RequestStatusBadge.vue';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import AppLayout from '@/layouts/AppLayout.vue';
+import { requestListBreadcrumbs } from '@/lib/requestLists';
+import {
+    dashboard as supplyDashboardRoute,
+    requests as supplyRequestsRoute,
+} from '@/routes/supply';
+import { detail as supplyRequestDetailRoute } from '@/routes/supply/requests';
 
 import type { BreadcrumbItem } from '@/types';
 
@@ -32,7 +38,9 @@ defineProps<{
     recentRequests: RecentRequest[];
 }>();
 
-const breadcrumbs: BreadcrumbItem[] = [{ title: 'Снабжение', href: '/supply' }];
+const breadcrumbs: BreadcrumbItem[] = requestListBreadcrumbs(
+    supplyDashboardRoute().url,
+);
 </script>
 
 <template>
@@ -146,7 +154,7 @@ const breadcrumbs: BreadcrumbItem[] = [{ title: 'Снабжение', href: '/su
                         Последние заявки на снабжение
                     </CardTitle>
                     <Link
-                        href="/supply/requests"
+                        :href="supplyRequestsRoute().url"
                         class="inline-flex items-center gap-1 text-xs text-muted-foreground transition-colors hover:text-foreground hover:underline"
                     >
                         Все заявки <ArrowRight class="h-3 w-3" />
@@ -154,7 +162,10 @@ const breadcrumbs: BreadcrumbItem[] = [{ title: 'Снабжение', href: '/su
                 </CardHeader>
                 <CardContent>
                     <div class="overflow-x-auto">
-                        <table class="w-full text-sm">
+                        <table
+                            class="w-full text-sm"
+                            aria-label="Последние заявки снабжения"
+                        >
                             <thead>
                                 <tr class="border-b border-border">
                                     <th
@@ -202,7 +213,10 @@ const breadcrumbs: BreadcrumbItem[] = [{ title: 'Снабжение', href: '/su
                                 >
                                     <td class="px-3 py-2.5">
                                         <Link
-                                            :href="`/supply/requests/${req.id}`"
+                                            :href="
+                                                supplyRequestDetailRoute(req.id)
+                                                    .url
+                                            "
                                             class="font-medium text-foreground hover:underline"
                                         >
                                             #{{ req.id }}
@@ -212,7 +226,10 @@ const breadcrumbs: BreadcrumbItem[] = [{ title: 'Снабжение', href: '/su
                                         class="max-w-80 min-w-52 px-3 py-2.5 text-foreground"
                                     >
                                         <Link
-                                            :href="`/supply/requests/${req.id}`"
+                                            :href="
+                                                supplyRequestDetailRoute(req.id)
+                                                    .url
+                                            "
                                             class="font-medium break-words hover:underline"
                                             >{{ req.name }}</Link
                                         >

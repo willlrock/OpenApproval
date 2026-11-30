@@ -4,10 +4,13 @@ set -euo pipefail
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 TEST_ROOT=$(mktemp -d)
 export TEST_ROOT
-export APP_USER="$(id -un)" APP_GROUP="$(id -gn)"
+APP_USER=$(id -un)
+APP_GROUP=$(id -gn)
+export APP_USER APP_GROUP
 export PGHOST=${PGHOST:-127.0.0.1} PGPORT=${PGPORT:-5432} PGUSER=${PGUSER:-postgres}
 export PGDATABASE="backup_roundtrip_$$"
-export REAL_PG_DUMP="$(command -v pg_dump)"
+REAL_PG_DUMP=$(command -v pg_dump)
+export REAL_PG_DUMP
 cleanup() {
     result=$?
     if [ "$result" -ne 0 ] && [ -f "$TEST_ROOT/result" ]; then cat "$TEST_ROOT/result"; fi
@@ -166,6 +169,31 @@ tar -czf "$legacy/private.tar.gz" -C "$snapshot" private
 printf modified-again > "$APP_DIR/storage/app/private/signatures/user.png"
 bash "$REPO/scripts/restore.sh" "$legacy" --confirm-replace > "$TEST_ROOT/result" 2>&1
 [ "$(cat "$APP_DIR/storage/app/private/signatures/user.png")" = original-signature ]
+# Web settings control the actual schedule and retention; a disabled schedule
+# still allows mandatory pre-deployment snapshots. Use separate history so the
+# recovery fixtures above are preserved.
+original_backup_root=$BACKUP_ROOT
+export BACKUP_ROOT="$TEST_ROOT/gui-backups"
+mkdir -p "$APP_DIR/storage/app/private/operations"
+cat > "$APP_DIR/storage/app/private/operations/backup-settings.json" <<'JSON'
+{"daily_enabled":true,"daily_time":"00:00","keep_daily":2,"keep_deploy":1,"min_free_mb":256,"online_attempts":2}
+JSON
+bash "$REPO/scripts/backup.sh" --scheduled-daily > "$TEST_ROOT/result" 2>&1
+[ -f "$BACKUP_ROOT/.daily-schedule-date" ]
+[ "$(find "$BACKUP_ROOT" -name SHA256SUMS | wc -l)" = 1 ]
+bash "$REPO/scripts/backup.sh" --scheduled-daily > "$TEST_ROOT/result" 2>&1
+[ "$(find "$BACKUP_ROOT" -name SHA256SUMS | wc -l)" = 1 ]
+sed -i 's/"daily_enabled":true/"daily_enabled":false/' "$APP_DIR/storage/app/private/operations/backup-settings.json"
+rm "$BACKUP_ROOT/.daily-schedule-date"
+bash "$REPO/scripts/backup.sh" --scheduled-daily > "$TEST_ROOT/result" 2>&1
+[ "$(find "$BACKUP_ROOT" -name SHA256SUMS | wc -l)" = 1 ]
+for _run in 1 2 3; do bash "$REPO/scripts/backup.sh" --daily > "$TEST_ROOT/result" 2>&1; done
+[ "$(find "$BACKUP_ROOT" -name backup-kind.txt -exec cat {} \; | grep -c '^daily$')" = 2 ]
+for _run in 1 2; do bash "$REPO/scripts/backup.sh" --online-deploy > "$TEST_ROOT/result" 2>&1; done
+[ "$(find "$BACKUP_ROOT" -name backup-kind.txt -exec cat {} \; | grep -c '^deploy$')" = 1 ]
+export BACKUP_ROOT=$original_backup_root
+rm "$APP_DIR/storage/app/private/operations/backup-settings.json"
+
 # A failing DB restore never reopens the app or starts workers.
 printf '#!/usr/bin/env bash\nexit 7\n' > "$TEST_ROOT/bin/pg_restore"
 chmod +x "$TEST_ROOT/bin/pg_restore"

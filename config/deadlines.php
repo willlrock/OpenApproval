@@ -9,7 +9,6 @@ return [
     | старше указанного количества часов.
     */
     'stuck_after_hours'     => env('DEADLINES_STUCK_AFTER_HOURS', 24),
-    'escalate_after_hours'  => env('DEADLINES_ESCALATE_AFTER_HOURS', 48),
 
     /*
     | Кулдаун между повторными напоминаниями одному и тому же approver-у

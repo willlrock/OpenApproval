@@ -25,6 +25,7 @@ defineProps<{
     <Head title="Вход в систему" />
 
     <div
+        data-approval-interface
         class="relative flex min-h-screen items-center justify-center overflow-hidden bg-slate-50 dark:bg-[#0a0a0a]"
     >
         <!-- Декоративные элементы фона -->
@@ -37,15 +38,11 @@ defineProps<{
 
         <div class="z-10 w-full max-w-md p-6">
             <div class="mb-10 flex flex-col items-center">
-                <div
-                    class="mb-6 flex h-16 w-16 items-center justify-center rounded-2xl bg-white shadow-xl dark:bg-[#161615]"
-                >
-                    <AppLogoIcon class="h-10 w-10 fill-primary" />
-                </div>
+                <AppLogoIcon class="mb-6 size-12" aria-hidden="true" />
                 <h1
                     class="text-3xl font-bold tracking-tight text-slate-900 dark:text-white"
                 >
-                    TEG Approval Bot
+                    OpenApproval
                 </h1>
                 <p
                     class="mt-2 text-muted-foreground dark:text-muted-foreground"

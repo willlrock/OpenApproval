@@ -1,4 +1,4 @@
-import { requestStatusLabels } from '@/lib/requestLabels';
+import { RequestStatus, requestStatusLabels } from '@/lib/requestLabels';
 
 const moneyFormatter = new Intl.NumberFormat('ru-RU', {
     minimumFractionDigits: 2,
@@ -31,15 +31,15 @@ export const statusToneClasses: Record<StatusTone, string> = {
 };
 
 const requestTones: Record<string, StatusTone> = {
-    draft: 'neutral',
-    approval_paused: 'pending',
-    pending_approval: 'pending',
-    approved: 'success',
-    revision_requested: 'pending',
-    pending_supply: 'supply',
-    rejected: 'danger',
-    cancelled: 'neutral',
-    paid: 'paid',
+    [RequestStatus.DRAFT]: 'neutral',
+    [RequestStatus.APPROVAL_PAUSED]: 'pending',
+    [RequestStatus.PENDING_APPROVAL]: 'pending',
+    [RequestStatus.APPROVED]: 'success',
+    [RequestStatus.REVISION_REQUESTED]: 'pending',
+    [RequestStatus.PENDING_SUPPLY]: 'supply',
+    [RequestStatus.REJECTED]: 'danger',
+    [RequestStatus.CANCELLED]: 'neutral',
+    [RequestStatus.PAID]: 'paid',
 };
 
 export function requestStatusPresentation(status: string) {

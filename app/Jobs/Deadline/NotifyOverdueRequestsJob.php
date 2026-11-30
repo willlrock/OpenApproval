@@ -4,8 +4,9 @@ namespace App\Jobs\Deadline;
 
 use App\Models\ApprovalRequest;
 use App\Models\RequestTranche;
+use App\Models\Role;
 use App\Services\DeadlineNotifier;
-use Carbon\Carbon;
+use App\Support\RequestStatus;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -30,14 +31,18 @@ class NotifyOverdueRequestsJob implements ShouldQueue
 
     public function handle(DeadlineNotifier $notifier): void
     {
-        $now = Carbon::now();
         $sent = 0;
-        $flagged = 0;
+        $overdue = ApprovalRequest::query()->select('approval_requests.id')
+            ->where(fn ($query) => $query->overduePayment(includeRejected: true)->orWhere(fn ($supply) => $supply->overdueSupply()));
+        $flagged = ApprovalRequest::query()->where('is_overdue', false)
+            ->whereIn('id', clone $overdue)->toBase()->update(['is_overdue' => true]);
+        $cleared = ApprovalRequest::query()->where('is_overdue', true)
+            ->whereNotIn('id', $overdue)->toBase()->update(['is_overdue' => false]);
 
         // 1) Просрочка оплаты по заявке
         $payment = ApprovalRequest::query()
             ->unscheduledPayment()->overduePayment()
-            ->get();
+            ->lazyById();
 
         foreach ($payment as $req) {
             $params = [
@@ -48,23 +53,18 @@ class NotifyOverdueRequestsJob implements ShouldQueue
             $role = $req->transaction_type === 'cash' ? 'treasurer' : 'accountant';
 
             $sent += $notifier->sendToRoles([$role], 'bot.dl_overdue_payment', $params, $req->project_id);
-            $sent += $notifier->sendToRoles(['admin'], 'bot.dl_overdue_admin_summary', [
+            $sent += $notifier->sendToRoles(Role::ADMINISTRATIVE, 'bot.dl_overdue_admin_summary', [
                 ...$params,
-                'type' => 'Оплата',
+                'deadline_kind' => 'payment',
             ]);
 
-            if (! $req->is_overdue) {
-                $req->is_overdue = true;
-                $req->save();
-                $flagged++;
-            }
         }
 
         // 2) Просрочка поставки
         $supply = ApprovalRequest::query()
-            ->with('applicant')
+            ->with(['applicant', 'supplyApplicant'])
             ->overdueSupply()
-            ->get();
+            ->lazyById();
 
         foreach ($supply as $req) {
             $params = [
@@ -73,55 +73,41 @@ class NotifyOverdueRequestsJob implements ShouldQueue
                 'date' => $req->deadline_from_supplier->format('d.m.Y'),
             ];
 
-            $sent += $notifier->sendToRoles(['supplier'], 'bot.dl_overdue_supply', $params);
+            $sent += $notifier->sendToSupplyParticipants($req, $params, overdue: true);
 
-            if ($req->applicant) {
-                if ($notifier->send($req->applicant, 'bot.dl_overdue_supply', $params)) {
-                    $sent++;
-                }
-            }
-
-            $sent += $notifier->sendToRoles(['admin'], 'bot.dl_overdue_admin_summary', [
+            $sent += $notifier->sendToRoles(Role::ADMINISTRATIVE, 'bot.dl_overdue_admin_summary', [
                 ...$params,
-                'type' => 'Поставка',
+                'deadline_kind' => 'supply',
             ]);
 
-            if (! $req->is_overdue) {
-                $req->is_overdue = true;
-                $req->save();
-                $flagged++;
-            }
         }
 
         // 3) Просрочка отдельных траншей
         $tranches = RequestTranche::query()
             ->with('approvalRequest')
             ->overdue()
-            ->get();
+            ->lazyById();
 
         foreach ($tranches as $tranche) {
             $req = $tranche->approvalRequest;
-            if (! $req || $req->status !== 'approved') {
+            if (! $req || $req->status !== RequestStatus::APPROVED) {
                 continue;
             }
 
             $role = $req->transaction_type === 'cash' ? 'treasurer' : 'accountant';
             $params = [
                 'id' => $req->id,
+                'tranche_id' => $tranche->id,
+                'reason' => $tranche->failure_reason ?: '—',
                 'amount' => number_format((float) $tranche->amount, 2, '.', ' '),
                 'currency' => $req->currency ?? '',
                 'date' => ($tranche->due_date ?? $req->deadline_date)->format('d.m.Y'),
             ];
 
-            $sent += $notifier->sendToRoles([$role], 'bot.dl_overdue_tranche', $params, $req->project_id);
+            $sent += $notifier->sendToRoles([$role], $tranche->status === 'failed' ? 'bot.dl_overdue_rejected_tranche' : 'bot.dl_overdue_tranche', $params, $req->project_id);
 
-            if (! $req->is_overdue) {
-                $req->is_overdue = true;
-                $req->save();
-                $flagged++;
-            }
         }
 
-        Log::info("NotifyOverdueRequestsJob done: messages_sent={$sent}, flagged_overdue={$flagged}");
+        Log::info("NotifyOverdueRequestsJob done: messages_sent={$sent}, flagged_overdue={$flagged}, cleared_overdue={$cleared}");
     }
 }

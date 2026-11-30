@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\ApprovalRequest;
 use App\Models\User;
+use App\Support\RequestStatus;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
@@ -18,7 +19,7 @@ class ApprovalWorkflow
             app(ApprovalParticipantPolicy::class)->assertCanDecide($request, $actor);
             $level = $request->expected_approval_level;
             $current = $request->approvals->where('level', $level)->where('approver_id', $actor->id)->where('status', 'pending')->first();
-            if ($request->revision !== $revision || ! $actor->fresh()->isApproved() || $request->isManagementDocument() || $request->status !== 'pending_approval' || ! $current
+            if ($request->revision !== $revision || ! $actor->fresh()->isApproved() || $request->isManagementDocument() || $request->status !== RequestStatus::PENDING_APPROVAL || ! $current
                 || $request->approvals->where('level', '>', $level)->isNotEmpty()
                 || $request->approvals->where('approver_id', $newApproverId)->isNotEmpty()) {
                 throw ValidationException::withMessages(['error' => 'Маршрут уже изменился или добавление согласующего недопустимо.']);
@@ -34,12 +35,12 @@ class ApprovalWorkflow
         });
     }
 
-    public function approve(int $id, User $user, ?string $comment, int $revision = 1): array
+    public function approve(int $id, User $user, ?string $comment, int $revision = 1, ?string $pastDateReason = null): array
     {
-        return DB::transaction(function () use ($id, $user, $comment, $revision) {
+        return DB::transaction(function () use ($id, $user, $comment, $revision, $pastDateReason) {
             app(ApprovalParticipantPolicy::class)->lockWorkflow();
             $request = ApprovalRequest::query()->lockForUpdate()->findOrFail($id);
-            if ($request->revision !== $revision || ! $user->isApproved() || $request->status !== 'pending_approval') {
+            if ($request->revision !== $revision || ! $user->isApproved() || $request->status !== RequestStatus::PENDING_APPROVAL) {
                 throw ValidationException::withMessages(['error' => 'Заявка уже обработана или доступ отозван.']);
             }
             app(ApprovalParticipantPolicy::class)->assertCanDecide($request, $user);
@@ -47,6 +48,19 @@ class ApprovalWorkflow
                 ->where('approver_id', $user->id)->where('status', 'pending')->lockForUpdate()->first();
             if (! $approval) {
                 throw ValidationException::withMessages(['error' => 'У вас нет прав для согласования этой заявки.']);
+            }
+            $next = $request->approvals()->whereKeyNot($approval->id)->where('status', '!=', 'approved')->orderBy('level')->first();
+            if ($next && ($next->status !== 'pending' || $next->level <= $approval->level)) {
+                throw ValidationException::withMessages(['error' => 'Маршрут согласования непоследователен. Обратитесь к администратору.']);
+            }
+            if ($request->isManagementDocument() && app(ManagementDocumentService::class)->requiresPastDateConfirmation($request)) {
+                $reason = trim($pastDateReason ?? '');
+                if ($reason === '' || mb_strlen($reason) > 1000) {
+                    throw ValidationException::withMessages(['past_date_reason' => 'Подтвердите прошедшую дату вступления в силу и укажите причину.']);
+                }
+                app(RequestAuditTrail::class)->record($request, $user, 'past_effective_date_confirmed', [
+                    'date' => $request->effective_date->toDateString(), 'reason' => $reason,
+                ]);
             }
 
             if (! $request->applicant_signature_snapshot_path && $request->applicant?->signature_path) {
@@ -57,13 +71,12 @@ class ApprovalWorkflow
                 app(ManagementDocumentService::class)->captureSignature($approval);
             }
             $approval->update(['status' => 'approved', 'action_date' => now(), 'comment' => $comment]);
-            $next = $request->approvals()->where('level', $approval->level + 1)->first();
             if ($next) {
                 $request->update(['expected_approval_level' => $next->level]);
             } elseif ($request->isManagementDocument()) {
-                app(ManagementDocumentService::class)->finalize($request->fresh()->load(['project', 'applicant', 'approvals.approver']));
+                app(ManagementDocumentService::class)->approve($request);
             } else {
-                $request->update(['status' => $request->type === 'supply' ? 'pending_supply' : 'approved']);
+                $request->update(['status' => $request->type === 'supply' ? RequestStatus::PENDING_SUPPLY : RequestStatus::APPROVED]);
                 if ($request->type !== 'supply' && $request->tranches()->doesntExist() && $request->total_price > 0) {
                     $request->tranches()->create([
                         'amount' => $request->total_price, 'percent' => 100,
@@ -89,7 +102,7 @@ class ApprovalWorkflow
         return DB::transaction(function () use ($id, $actor, $reason, $revision, $changes) {
             app(ApprovalParticipantPolicy::class)->lockWorkflow();
             $request = ApprovalRequest::lockForUpdate()->findOrFail($id);
-            abort_unless($request->status === 'pending_approval' && $request->revision === $revision, 409, 'Заявка уже обработана или изменилась.');
+            abort_unless($request->status === RequestStatus::PENDING_APPROVAL && $request->revision === $revision, 409, 'Заявка уже обработана или изменилась.');
             abort_if($changes && ($request->isManagementDocument() || $request->supply_applicant_id), 409);
             if ($changes) {
                 abort_unless(app(ApprovalParticipantPolicy::class)->canDecide($request, $actor), 403);
@@ -97,7 +110,7 @@ class ApprovalWorkflow
             app(ApprovalParticipantPolicy::class)->assertCanDecide($request, $actor);
             $approval = $request->approvals()->where('level', $request->expected_approval_level)->where('approver_id', $actor->id)->where('status', 'pending')->lockForUpdate()->firstOrFail();
             $approval->update(['status' => 'rejected', 'action_date' => now(), 'comment' => ($changes ? 'На доработку: ' : '').$reason]);
-            $request->update(['status' => $changes ? 'revision_requested' : 'rejected']);
+            $request->update(['status' => $changes ? RequestStatus::REVISION_REQUESTED : RequestStatus::REJECTED]);
             app(RequestEffects::class)->record($request, $request->status, ['reason' => $reason]);
 
             return [$request->load('applicant'), $approval];

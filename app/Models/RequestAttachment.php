@@ -6,6 +6,10 @@ use Illuminate\Database\Eloquent\Model;
 
 class RequestAttachment extends Model
 {
+    public const MAX_FILES = 20;
+
+    public const MAX_KILOBYTES = 15360;
+
     protected $fillable = [
         'approval_request_id',
         'file_type',
@@ -31,7 +35,8 @@ class RequestAttachment extends Model
             ? $name : 'Вложение №'.$id.'.'.$type;
     }
 
-    public function approvalRequest()
+    /** @return \Illuminate\Database\Eloquent\Relations\BelongsTo<ApprovalRequest, $this> */
+    public function approvalRequest(): \Illuminate\Database\Eloquent\Relations\BelongsTo
     {
         return $this->belongsTo(ApprovalRequest::class);
     }

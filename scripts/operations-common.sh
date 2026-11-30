@@ -6,6 +6,7 @@ OPS_CONFIG=${OPS_CONFIG:-/etc/teg-approval-backup.env}
 if [ -r "$OPS_CONFIG" ]; then
     set -a
     # This is a root-owned shell environment file, never a downloaded artifact.
+    # shellcheck source=/dev/null
     source "$OPS_CONFIG"
     set +a
 fi
@@ -74,6 +75,8 @@ pause_app() {
     done
     cd "$APP_DIR"
     app_php artisan down --retry=30
+    # The exit trap initializes result before using it.
+    # shellcheck disable=SC2154
     trap 'result=$?; if [ "$result" -ne 0 ]; then
         if [ "${OPS_READ_ONLY_BACKUP:-0}" = 1 ]; then
             trap - EXIT

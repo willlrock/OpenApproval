@@ -20,6 +20,9 @@ return new class extends Migration
         if (DB::connection()->getDriverName() !== 'pgsql') {
             return;
         }
+        if (DB::table('approval_requests')->whereNotIn('status', ['draft', 'pending_approval', 'approved', 'rejected', 'paid'])->exists()) {
+            throw new RuntimeException('The legacy status constraint cannot represent current requests. Preserve the data and recover forward.');
+        }
         DB::statement("ALTER TABLE approval_requests ADD CONSTRAINT approval_requests_status_check CHECK (status::text = ANY (ARRAY['draft', 'pending_approval', 'approved', 'rejected', 'paid']::text[]))");
     }
 };

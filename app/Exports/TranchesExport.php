@@ -7,8 +7,10 @@ use Maatwebsite\Excel\Concerns\FromQuery;
 use Maatwebsite\Excel\Concerns\WithHeadings;
 use Maatwebsite\Excel\Concerns\WithMapping;
 
-class TranchesExport implements FromQuery, WithHeadings, WithMapping
+class TranchesExport extends \PhpOffice\PhpSpreadsheet\Cell\DefaultValueBinder implements \Maatwebsite\Excel\Concerns\WithCustomValueBinder, \Maatwebsite\Excel\Concerns\WithEvents, \Maatwebsite\Excel\Concerns\WithStrictNullComparison, FromQuery, WithHeadings, WithMapping
 {
+    use BindsTextSafely;
+
     protected $user;
 
     public function __construct($user)
@@ -16,23 +18,13 @@ class TranchesExport implements FromQuery, WithHeadings, WithMapping
         $this->user = $user;
     }
 
-    public function query()
+    /** @return \Illuminate\Database\Eloquent\Builder<RequestTranche> */
+    public function query(): \Illuminate\Database\Eloquent\Builder
     {
-        $role = $this->user->role;
-
         return RequestTranche::query()
             ->with(['approvalRequest.project', 'approvalRequest.applicant'])
-            ->whereHas('approvalRequest', function($q) use ($role) {
-                $q->whereIn('status', ['approved', 'paid'])
-                    ->where('type', '!=', 'management_document');
-                // Бухгалтер — только перечисления. Казначей/admin/superadmin — все типы.
-                if ($role === 'accountant') {
-                    $q->where('transaction_type', 'bank');
-                }
-                if (!in_array($role, ['admin', 'superadmin'], true)) {
-                    $q->whereIn('project_id', $this->user->projects()->pluck('projects.id'));
-                }
-            });
+            ->whereIn('approval_request_id', app(\App\Services\ApprovalRequestAccess::class)
+                ->financialQuery(\App\Models\ApprovalRequest::query(), $this->user)->select('approval_requests.id'));
     }
 
     public function headings(): array
@@ -58,11 +50,13 @@ class TranchesExport implements FromQuery, WithHeadings, WithMapping
             $tranche->approvalRequest->project->name ?? 'N/A',
             $tranche->approvalRequest->applicant->full_name ?? 'N/A',
             $tranche->approvalRequest->supplier_name,
-            number_format($tranche->amount, 2, '.', ''),
+            round((float) $tranche->amount, 2),
             $tranche->approvalRequest->currency,
             $tranche->due_date ? $tranche->due_date->format('d.m.Y') : '—',
             $tranche->comment,
-            $tranche->status === 'paid' ? 'Оплачен' : 'Ожидает',
+            $tranche->cashStatusLabel('ru') ?? match ($tranche->status) {
+                'paid' => 'Оплачен', 'failed' => 'Отклонён', default => 'Ожидает'
+            },
             $tranche->created_at->format('d.m.Y H:i'),
         ];
     }

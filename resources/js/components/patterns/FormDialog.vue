@@ -6,11 +6,16 @@ import { DialogClose, DialogContent } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';
 import FormActions from './FormActions.vue';
 defineOptions({ inheritAttrs: false });
-const props = defineProps<{
-    errors?: Record<string, string>;
-    summaryId?: string;
-    class?: HTMLAttributes['class'];
-}>();
+const props = withDefaults(
+    defineProps<{
+        errors?: Record<string, string>;
+        summaryId?: string;
+        // Lead-in of the error summary; deletions say «Не удалось удалить:».
+        summaryTitle?: string;
+        class?: HTMLAttributes['class'];
+    }>(),
+    { summaryTitle: 'Не удалось сохранить:' },
+);
 const body = ref<HTMLElement>();
 const summary = ref<HTMLElement>();
 watch(
@@ -47,7 +52,7 @@ watch(
                 role="alert"
                 class="rounded-md border border-destructive/30 p-3 text-sm text-destructive"
             >
-                <p class="font-medium">Не удалось сохранить:</p>
+                <p class="font-medium">{{ summaryTitle }}</p>
                 <ul class="mt-1 list-inside list-disc">
                     <li
                         v-for="message in [...new Set(Object.values(errors))]"

@@ -7,13 +7,30 @@ use Maatwebsite\Excel\Concerns\FromCollection;
 use Maatwebsite\Excel\Concerns\WithHeadings;
 use Maatwebsite\Excel\Concerns\WithMapping;
 
-class RequestItemsExport implements FromCollection, WithHeadings, WithMapping
+class RequestItemsExport extends \PhpOffice\PhpSpreadsheet\Cell\DefaultValueBinder implements \Maatwebsite\Excel\Concerns\WithCustomValueBinder, \Maatwebsite\Excel\Concerns\WithEvents, \Maatwebsite\Excel\Concerns\WithStrictNullComparison, FromCollection, WithHeadings, WithMapping
 {
+    use BindsTextSafely;
+
     protected ApprovalRequest $request;
+
+    private int $index = 0;
 
     public function __construct(ApprovalRequest $request)
     {
         $this->request = $request;
+    }
+
+    /**
+     * Shared HTTP response for every "download items" button. Callers apply their
+     * own access rules before calling this.
+     */
+    public static function download(ApprovalRequest $request)
+    {
+        if ($request->items->isEmpty()) {
+            return back()->withErrors(['error' => 'У заявки нет позиций для экспорта.']);
+        }
+
+        return \Maatwebsite\Excel\Facades\Excel::download(new self($request), "request_{$request->id}_items.xlsx");
     }
 
     public function collection()
@@ -35,16 +52,15 @@ class RequestItemsExport implements FromCollection, WithHeadings, WithMapping
 
     public function map($item): array
     {
-        static $index = 0;
-        $index++;
+        $this->index++;
 
         return [
-            $index,
+            $this->index,
             $item->name,
             $item->description ?? '',
-            $item->quantity,
-            $item->price_per_unit ? number_format($item->price_per_unit, 2, '.', '') : '',
-            $item->total_price ? number_format($item->total_price, 2, '.', '') : '',
+            (float) $item->quantity,
+            $item->price_per_unit !== null ? round((float) $item->price_per_unit, 2) : null,
+            $item->total_price !== null ? round((float) $item->total_price, 2) : null,
         ];
     }
 }

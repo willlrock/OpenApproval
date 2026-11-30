@@ -29,10 +29,10 @@ class CheckDeadlinesJob implements ShouldQueue
         Log::info('CheckDeadlinesJob: starting deadline sweep');
 
         Bus::chain([
-            new NotifyStuckApprovalsJob(),
-            new NotifyPaymentDeadlinesJob(),
-            new NotifySupplyDeadlinesJob(),
-            new NotifyOverdueRequestsJob(),
+            new NotifyStuckApprovalsJob,
+            new NotifyPaymentDeadlinesJob,
+            new NotifySupplyDeadlinesJob,
+            new NotifyOverdueRequestsJob,
         ])->onQueue(config('deadlines.queue', 'deadlines'))->dispatch();
     }
 }

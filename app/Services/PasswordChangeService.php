@@ -43,6 +43,34 @@ class PasswordChangeService
         ];
     }
 
+    /**
+     * Set a new password and revoke everything the old one granted. Call inside
+     * the caller's transaction with the user row locked. $temporary marks an
+     * administrator-issued password that must be changed at the next login.
+     */
+    public function replace(User $user, string $password, bool $temporary = false, ?string $keepSessionId = null): void
+    {
+        $user->forceFill([
+            'password' => $password,
+            'password_change_required' => $temporary,
+            'password_change_due_at' => null,
+        ])->save();
+        $this->revokeCredentials($user, $keepSessionId);
+    }
+
+    /** Sign out other sessions and invalidate remember-me, recovery and Telegram-link tokens. */
+    public function revokeCredentials(User $user, ?string $keepSessionId = null): void
+    {
+        $user->forceFill([
+            'remember_token' => Str::random(60),
+            'telegram_link_token_hash' => null,
+            'telegram_link_expires_at' => null,
+        ])->save();
+        \Illuminate\Support\Facades\DB::table('web_password_recoveries')->where('user_id', $user->id)->delete();
+        \Illuminate\Support\Facades\DB::table('sessions')->where('user_id', $user->id)
+            ->when($keepSessionId, fn ($query, $id) => $query->where('id', '!=', $id))->delete();
+    }
+
     public function temporaryPassword(): string
     {
         return Str::password(20, symbols: false);

@@ -35,7 +35,7 @@ beforeEach(function () {
 test('removing a required current or future signature pauses the document and permits explicit recovery', function (int $level) {
     $signer = $level === 1 ? $this->first : $this->future;
     $this->request->update(['type' => 'management_document']);
-    $this->actingAs($this->admin)->delete(route('users.signature.delete', $signer))->assertRedirect()->assertSessionHasNoErrors();
+    $this->actingAs($this->admin)->delete(route('users.signature.delete', $signer), ['signature_reason' => 'Signature removed in test'])->assertRedirect()->assertSessionHasNoErrors();
 
     $request = $this->request->fresh();
     expect($request->status)->toBe('approval_paused')->and($request->revision)->toBe(1)
@@ -45,7 +45,7 @@ test('removing a required current or future signature pauses the document and pe
     expect(fn () => app(ApprovalWorkflow::class)->approve($request->id, $this->first, null))->toThrow(ValidationException::class);
     $this->assertDatabaseHas('request_effects', ['approval_request_id' => $request->id, 'event' => 'route-paused:'.$signer->id]);
 
-    $this->delete(route('users.signature.delete', $signer))->assertRedirect();
+    $this->delete(route('users.signature.delete', $signer), ['signature_reason' => 'Signature removed in test'])->assertRedirect();
     expect($request->fresh()->route_recovery_sequence)->toBe(1);
     // Restoring the dependency never silently resumes a paused document.
     $signer->update(['signature_path' => 'signatures/restored.png']);
@@ -68,7 +68,7 @@ test('signature removal leaves optional signatures and completed decisions uncha
     if ($kind === 'finished') {
         $this->request->update(['status' => 'approved']);
     }
-    $this->actingAs($this->admin)->delete(route('users.signature.delete', $this->first))->assertRedirect();
+    $this->actingAs($this->admin)->delete(route('users.signature.delete', $this->first), ['signature_reason' => 'Signature removed in test'])->assertRedirect();
     expect($this->request->fresh()->status)->toBe($kind === 'finished' ? 'approved' : 'pending_approval')
         ->and(DB::table('request_effects')->count())->toBe(0);
     if ($kind !== 'optional') {
@@ -117,7 +117,7 @@ test('dependency changes roll back when their pause cannot be persisted', functi
         $this->actingAs($this->admin);
         if ($change === 'signature') {
             $this->request->update(['type' => 'management_document']);
-            $this->delete(route('users.signature.delete', $this->first));
+            $this->delete(route('users.signature.delete', $this->first), ['signature_reason' => 'Signature removed in test']);
         } else {
             $this->put(route('projects.update', $this->project), ['name' => $this->project->name, 'is_active' => false]);
         }

@@ -21,12 +21,8 @@ __pycache__/
 .env.production
 .env.*
 !.env.example
-*.pem
-*.key
-*.p12
-*.pfx
 /database/*.sqlite*
-/database/*.db
+/.serena/
 .phpactor.json
 .phpunit.result.cache
 Homestead.json
@@ -40,4 +36,14 @@ yarn-error.log
 /.vscode
 /.zed
 /.claude/settings.local.json
+
+/playwright-report/
+/test-results/
+
+# Local credentials, databases and tooling
+*.pem
+*.key
+*.p12
+*.pfx
+/database/*.db
 /.local/

@@ -90,3 +90,63 @@ test('monitoring does not initialize or send without a dsn', () => {
         [{ name: 'GlobalHandlers' }],
     );
 });
+
+test('network failures include only endpoint category method and connection state', () => {
+    globalThis.window = { location: { origin: 'https://app.example', pathname: '/dashboard' } };
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { onLine: false } });
+    const safe = scrubBrowserEvent(
+        { event_id: 'network-1', contexts: { network: { secret: 'private-context' } } },
+        '/dashboard',
+        {
+            isAxiosError: true,
+            code: 'ERR_NETWORK',
+            config: {
+                url: '/request-drafts/private-draft-id/submit?token=private-token',
+                method: 'post',
+                data: { supplier: 'private-supplier' },
+                headers: { Authorization: 'Bearer private-credential' },
+            },
+            request: { responseURL: 'private-url' },
+        },
+    );
+    assert.deepEqual(safe.contexts.network, {
+        route: 'draft-submit', method: 'POST', target: 'same-origin', online: false, http_status: null,
+    });
+    assert.ok(!JSON.stringify(safe).includes('private-'));
+});
+
+test('unknown external and malformed network metadata never leak URL contents or discard the original error', () => {
+    globalThis.window = { location: { origin: 'https://app.example' } };
+    for (const [url, route, target] of [
+        ['/dashboard/requests/2686/approve?comment=private-comment', 'request-decision', 'same-origin'],
+        ['/verify/2686/private-hash', 'other', 'same-origin'],
+        ['https://private-host.example/request-drafts/private-id/submit', 'other', 'external'],
+    ]) {
+        const safe = scrubBrowserEvent({ event_id: 'network-2' }, '/dashboard', {
+            isAxiosError: true, code: 'ERR_NETWORK', config: { url, method: 'private-method' },
+        });
+        assert.equal(safe.contexts.network.route, route);
+        assert.equal(safe.contexts.network.target, target);
+        assert.equal(safe.contexts.network.method, 'unknown');
+        assert.ok(!JSON.stringify(safe).includes('private-'));
+        assert.ok(!JSON.stringify(safe).includes('2686'));
+    }
+    const malformed = scrubBrowserEvent({ event_id: 'network-3' }, '/dashboard', {
+        isAxiosError: true, code: 'ERR_NETWORK', config: { url: 'https://[' },
+    });
+    assert.equal(malformed.event_id, 'network-3');
+    assert.ok(!('contexts' in malformed));
+    const unrelated = scrubBrowserEvent({ event_id: 'other' }, '/dashboard', new Error('ordinary failure'));
+    assert.ok(!('contexts' in unrelated));
+});
+
+test('the SDK hook reads the original Axios error without accepting arbitrary event contexts', () => {
+    globalThis.document = { querySelector: () => ({ content: 'https://public@example.com/1' }) };
+    globalThis.window = { location: { origin: 'https://app.example', pathname: '/dashboard' } };
+    initializeMonitoring({});
+    const safe = initializations.at(-1).beforeSend({ event_id: 'hook' }, {
+        originalException: { isAxiosError: true, code: 'ERR_NETWORK', config: { method: 'get', url: '/dashboard/requests' } },
+    });
+    assert.equal(safe.contexts.network.route, 'request-list');
+    assert.equal(safe.contexts.network.method, 'GET');
+});

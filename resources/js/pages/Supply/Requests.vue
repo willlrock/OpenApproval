@@ -5,6 +5,9 @@ import FilterBar from '@/components/FilterBar.vue';
 import type { FilterField } from '@/components/FilterBar.vue';
 import AppPage from '@/components/patterns/AppPage.vue';
 import ContentState from '@/components/patterns/ContentState.vue';
+import ListLoadError from '@/components/patterns/ListLoadError.vue';
+import ListPagination from '@/components/patterns/ListPagination.vue';
+import ListResultCount from '@/components/patterns/ListResultCount.vue';
 import MoneyAmount from '@/components/patterns/MoneyAmount.vue';
 import PageHeader from '@/components/patterns/PageHeader.vue';
 import RequestStatusBadge from '@/components/patterns/RequestStatusBadge.vue';
@@ -14,37 +17,17 @@ import { Card } from '@/components/ui/card';
 import { useListFeedback } from '@/composables/useListFeedback';
 import AppLayout from '@/layouts/AppLayout.vue';
 import { requestDetailHref } from '@/lib/request-detail';
-import { requestStatusLabels } from '@/lib/requestLabels';
-import type { BreadcrumbItem } from '@/types';
+import { RequestStatus, requestStatusOptions } from '@/lib/requestLabels';
+import { requestListBreadcrumbs } from '@/lib/requestLists';
+import { requests as supplyRequestsRoute } from '@/routes/supply';
+import type {
+    BreadcrumbItem,
+    PaginatedData,
+    ProjectOption,
+    SupplyListRow,
+} from '@/types';
 
-interface PaginatedData<T> {
-    data: T[];
-    current_page: number;
-    last_page: number;
-    per_page: number;
-    total: number;
-    links: { url: string | null; label: string; active: boolean }[];
-}
-
-interface RequestItem {
-    id: number;
-    type: string;
-    name: string;
-    status: string;
-    currency: string | null;
-    total_price: number | null;
-    supplier_name: string | null;
-    created_at: string;
-    project: string | null;
-    applicant: string | null;
-    applicant_phone: string | null;
-    items_count: number;
-}
-
-interface ProjectOption {
-    id: number;
-    name: string;
-}
+type RequestItem = SupplyListRow;
 
 const requestListPage = usePage();
 
@@ -54,10 +37,9 @@ const props = defineProps<{
     filters: Record<string, string>;
 }>();
 
-const breadcrumbs: BreadcrumbItem[] = [
-    { title: 'Снабжение', href: '/supply' },
-    { title: 'Заявки', href: '/supply/requests' },
-];
+const breadcrumbs: BreadcrumbItem[] = requestListBreadcrumbs(
+    supplyRequestsRoute().url,
+);
 
 const search = ref(props.filters.search ?? '');
 const status = ref(props.filters.status ?? 'all');
@@ -69,24 +51,28 @@ const hasActiveFilters = computed(() =>
     ),
 );
 
+const filtersBar = ref<InstanceType<typeof FilterBar> | null>(null);
+
 function applyFilters() {
+    filtersBar.value?.cancelPending();
     const params: Record<string, string> = {};
     if (search.value) params.search = search.value;
     if (status.value && status.value !== 'all') params.status = status.value;
     if (projectId.value && projectId.value !== 'all')
         params.project_id = projectId.value;
-    router.get('/supply/requests', params, {
+    router.get(supplyRequestsRoute().url, params, {
         preserveState: true,
         replace: true,
     });
 }
 
 function resetFilters() {
+    filtersBar.value?.cancelPending();
     search.value = '';
     status.value = 'all';
     projectId.value = 'all';
     router.get(
-        '/supply/requests',
+        supplyRequestsRoute().url,
         {},
         {
             preserveState: true,
@@ -107,14 +93,15 @@ const filterFields = computed<FilterField[]>(() => [
         label: 'Статус',
         options: [
             { value: 'all', label: 'Все' },
-            ...[
-                'pending_supply',
-                'approval_paused',
-                'pending_approval',
-                'approved',
-                'rejected',
-                'paid',
-            ].map((value) => ({ value, label: requestStatusLabels[value] })),
+            ...requestStatusOptions([
+                RequestStatus.PENDING_SUPPLY,
+                RequestStatus.APPROVAL_PAUSED,
+                RequestStatus.PENDING_APPROVAL,
+                RequestStatus.APPROVED,
+                RequestStatus.REJECTED,
+                RequestStatus.PAID,
+                RequestStatus.CANCELLED,
+            ]),
         ],
     },
     {
@@ -141,8 +128,9 @@ const filterValues = computed({
         projectId.value = values.project_id;
     },
 });
-const { loading: listLoading, error: listError } =
-    useListFeedback('/supply/requests');
+const { loading: listLoading, error: listError } = useListFeedback(
+    supplyRequestsRoute().url,
+);
 </script>
 
 <template>
@@ -152,28 +140,12 @@ const { loading: listLoading, error: listError } =
                 title="Очередь снабжения"
                 description="Заявки для обработки, передачи на согласование и просмотра результата."
                 ><template #meta
-                    ><ContentState
-                        v-if="listLoading"
-                        kind="loading"
-                        layout="inline"
-                        message="Обновление списка…"
-                    />
-                    <p v-else role="status">
-                        Найдено: {{ requests.total }}
-                    </p></template
-                ></PageHeader
-            ><ContentState
-                v-if="listError"
-                kind="error"
-                layout="notice"
-                :message="listError"
-                ><template #actions
-                    ><Button variant="outline" @click="applyFilters"
-                        >Повторить</Button
-                    ></template
-                ></ContentState
-            >
+                    ><ListResultCount
+                        :loading="listLoading"
+                        :total="requests.total" /></template></PageHeader
+            ><ListLoadError :message="listError" @retry="applyFilters" />
             <FilterBar
+                ref="filtersBar"
                 v-model:values="filterValues"
                 :fields="filterFields"
                 @apply="applyFilters"
@@ -183,7 +155,10 @@ const { loading: listLoading, error: listError } =
             <!-- Table -->
             <Card :aria-busy="listLoading">
                 <div class="overflow-x-auto">
-                    <table class="w-full text-sm">
+                    <table
+                        class="w-full text-sm"
+                        aria-label="Очередь снабжения"
+                    >
                         <thead>
                             <tr class="border-b border-border bg-muted/50">
                                 <th
@@ -315,39 +290,12 @@ const { loading: listLoading, error: listError } =
                         >
                     </ContentState>
                 </div>
-                <div
-                    v-if="requests.last_page > 1"
-                    class="flex items-center justify-between border-t border-border px-4 py-3"
-                >
-                    <p class="text-sm text-muted-foreground">
-                        Всего: {{ requests.total }} · Страница
-                        {{ requests.current_page }} из {{ requests.last_page }}
-                    </p>
-                    <div class="flex gap-1">
-                        <template
-                            v-for="link in requests.links"
-                            :key="link.label"
-                        >
-                            <Link
-                                v-if="link.url"
-                                :href="link.url"
-                                :class="
-                                    link.active
-                                        ? 'bg-primary text-primary-foreground'
-                                        : 'text-muted-foreground hover:bg-accent'
-                                "
-                                class="rounded px-3 py-1.5 text-xs font-medium transition-colors"
-                                preserve-state
-                                ><span v-html="link.label"
-                            /></Link>
-                            <span
-                                v-else
-                                class="px-3 py-1.5 text-xs text-muted-foreground/50"
-                                v-html="link.label"
-                            />
-                        </template>
-                    </div>
-                </div>
+                <ListPagination
+                    :paginator="requests"
+                    label="Страницы очереди снабжения"
+                    preserve-state
+                    class="border-t border-border px-4 py-3"
+                />
             </Card>
         </AppPage>
     </AppLayout>

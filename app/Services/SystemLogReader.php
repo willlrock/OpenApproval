@@ -70,7 +70,7 @@ class SystemLogReader
             if ($result['unavailable']) {
                 continue;
             }
-            $available = $available || ! $result['unavailable'];
+            $available = true;
             $limited = $limited || $result['limited'];
             $entries = array_merge($entries, $result['entries']);
             $remaining -= min($remaining, (int) @filesize($path));
@@ -90,7 +90,7 @@ class SystemLogReader
         if (! is_file($path) || ! is_readable($path)) {
             return ['entries' => [], 'unavailable' => true, 'limited' => false];
         }
-        $handle = @fopen($path, 'rb');
+        $handle = $this->openFile($path);
         if ($handle === false) {
             return ['entries' => [], 'unavailable' => true, 'limited' => false];
         }
@@ -147,5 +147,11 @@ class SystemLogReader
         $text = preg_replace('~((?:["\x27]?[\w.-]*(?:password|passwd|secret|token|authorization|cookie|api[_-]?key)[\w.-]*["\x27]?)\s*[:=]\s*)("(?:\\\\.|[^"\\\\])*"|\x27[^\x27]*\x27|[^\s,;&}\r\n]+)~i', '$1[СКРЫТО]', $text);
 
         return $text;
+    }
+
+    /** @return resource|false */
+    protected function openFile(string $path): mixed
+    {
+        return @fopen($path, 'rb');
     }
 }

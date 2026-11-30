@@ -2,7 +2,8 @@
 
 namespace App\Telegram\Conversations;
 
-use App\Concerns\ConversationHelpers;
+use App\Concerns\ResilientCallbackAcknowledgements;
+use App\Concerns\ResilientTelegramReplies;
 use App\Helpers\BotLang;
 use App\Models\Project;
 use App\Models\User;
@@ -19,7 +20,8 @@ use SergiX44\Nutgram\Telegram\Types\Keyboard\InlineKeyboardMarkup;
 
 class CreateManagementDocument extends Conversation
 {
-    use ConversationHelpers;
+    use ResilientCallbackAcknowledgements;
+    use ResilientTelegramReplies;
 
     public ?int $projectId = null;
 
@@ -33,6 +35,8 @@ class CreateManagementDocument extends Conversation
 
     public ?string $submissionKey = null;
 
+    protected ?string $confirmationCallback = null;
+
     public ?string $sourceDocxPath = null;
 
     public ?string $previewPdfPath = null;
@@ -44,23 +48,23 @@ class CreateManagementDocument extends Conversation
     public function start(Nutgram $bot): void
     {
         $user = User::where('telegram_id', $bot->userId())->first();
-        if (! $user) {
+        if (! $user?->isApproved()) {
             $this->end();
 
             return;
         }
 
         if (! $user->signature_path || ! Storage::disk('local')->exists($user->signature_path)) {
-            $bot->sendMessage(__('bot.md_applicant_signature_missing', [], $user->lang ?? 'ru'));
+            $this->sendConversationMessage($bot, __('bot.md_applicant_signature_missing', [], $user->lang ?? 'ru'));
             $this->end();
 
             return;
         }
 
         $lang = $user->lang ?? 'ru';
-        $projects = $this->availableProjectsForUser($user);
+        $projects = app(\App\Services\ApprovalRequestCreation::class)->projects($user);
         if ($projects->isEmpty()) {
-            $bot->sendMessage(__('bot.no_projects_access', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.no_projects_access', [], $lang));
             $this->end();
 
             return;
@@ -72,7 +76,7 @@ class CreateManagementDocument extends Conversation
         }
         $this->withCancelButton($keyboard, $bot);
 
-        $bot->sendMessage(__('bot.md_select_project', [], $lang), parse_mode: 'HTML', reply_markup: $keyboard);
+        $this->sendConversationMessage($bot, __('bot.md_select_project', [], $lang), parse_mode: 'HTML', reply_markup: $keyboard);
         $this->next('handleProject');
     }
 
@@ -83,7 +87,7 @@ class CreateManagementDocument extends Conversation
             if ($this->isCancelled($bot)) {
                 return;
             }
-            $bot->sendMessage(__('bot.select_project_list', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.select_project_list', [], $lang));
 
             return;
         }
@@ -94,21 +98,21 @@ class CreateManagementDocument extends Conversation
         }
         $user = User::where('telegram_id', $bot->userId())->first();
         $projectId = (int) explode(':', $data)[1];
-        if (! $user || ! $this->availableProjectsForUser($user)->contains('id', $projectId)) {
-            $bot->answerCallbackQuery(text: __('bot.no_projects_access', [], $lang), show_alert: true);
+        if (! $user || ! app(\App\Services\ApprovalRequestCreation::class)->canUseProject($user, $projectId)) {
+            $this->acknowledgeCallback($bot, text: __('bot.no_projects_access', [], $lang), show_alert: true);
 
             return;
         }
 
         $this->projectId = $projectId;
-        $bot->answerCallbackQuery();
+        $this->acknowledgeCallback($bot);
 
         $keyboard = InlineKeyboardMarkup::make()
             ->addRow(InlineKeyboardButton::make(__('bot.md_kind_order', [], $lang), callback_data: 'md_kind:order'))
             ->addRow(InlineKeyboardButton::make(__('bot.md_kind_resolution', [], $lang), callback_data: 'md_kind:resolution'));
         $this->withCancelButton($keyboard, $bot);
 
-        $bot->sendMessage(__('bot.md_select_kind', [], $lang), reply_markup: $keyboard);
+        $this->sendConversationMessage($bot, __('bot.md_select_kind', [], $lang), reply_markup: $keyboard);
         $this->next('handleKind');
     }
 
@@ -119,7 +123,7 @@ class CreateManagementDocument extends Conversation
             if ($this->isCancelled($bot)) {
                 return;
             }
-            $bot->sendMessage(__('bot.select_from_btns', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.select_from_btns', [], $lang));
 
             return;
         }
@@ -134,8 +138,8 @@ class CreateManagementDocument extends Conversation
         }
 
         $this->documentKind = $kind;
-        $bot->answerCallbackQuery();
-        $bot->sendMessage(__('bot.md_enter_title', [], $lang), parse_mode: 'HTML', reply_markup: $this->cancelButton($bot));
+        $this->acknowledgeCallback($bot);
+        $this->sendConversationMessage($bot, __('bot.md_enter_title', [], $lang), parse_mode: 'HTML', reply_markup: $this->cancelButton($bot));
         $this->next('handleTitle');
     }
 
@@ -157,7 +161,7 @@ class CreateManagementDocument extends Conversation
             ->addRow(InlineKeyboardButton::make(__('bot.md_effective_specific', [], $lang), callback_data: 'md_effective:specific_date'));
         $this->withCancelButton($keyboard, $bot);
 
-        $bot->sendMessage(__('bot.md_select_effective_date', [], $lang), parse_mode: 'HTML', reply_markup: $keyboard);
+        $this->sendConversationMessage($bot, __('bot.md_select_effective_date', [], $lang), parse_mode: 'HTML', reply_markup: $keyboard);
         $this->next('handleEffectiveDateMode');
     }
 
@@ -168,7 +172,7 @@ class CreateManagementDocument extends Conversation
             if ($this->isCancelled($bot)) {
                 return;
             }
-            $bot->sendMessage(__('bot.select_from_btns', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.select_from_btns', [], $lang));
 
             return;
         }
@@ -184,10 +188,10 @@ class CreateManagementDocument extends Conversation
         }
 
         $this->effectiveDateMode = $mode;
-        $bot->answerCallbackQuery();
+        $this->acknowledgeCallback($bot);
 
         if ($mode === 'specific_date') {
-            $bot->sendMessage(__('bot.md_enter_effective_date', [], $lang), parse_mode: 'HTML', reply_markup: $this->cancelButton($bot));
+            $this->sendConversationMessage($bot, __('bot.md_enter_effective_date', [], $lang), parse_mode: 'HTML', reply_markup: $this->cancelButton($bot));
             $this->next('handleSpecificEffectiveDate');
 
             return;
@@ -208,10 +212,10 @@ class CreateManagementDocument extends Conversation
         try {
             $date = Carbon::createFromFormat('d.m.Y', $value)->startOfDay();
             if ($date->format('d.m.Y') !== $value) {
-                throw new \RuntimeException;
+                throw new \InvalidArgumentException;
             }
-        } catch (\Throwable) {
-            $bot->sendMessage(__('bot.md_effective_date_invalid', [], $lang));
+        } catch (\InvalidArgumentException) {
+            $this->sendConversationMessage($bot, __('bot.md_effective_date_invalid', [], $lang));
 
             return;
         }
@@ -226,12 +230,14 @@ class CreateManagementDocument extends Conversation
         $templatePath = app(ManagementDocumentService::class)->templatePath($this->documentKind);
 
         if (! is_file($templatePath)) {
-            $bot->sendMessage(__('bot.md_template_missing', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.md_template_missing', [], $lang));
             $this->end();
 
             return;
         }
 
+        // The file is sent at once; earlier replies must not arrive after it.
+        $this->deliverConversationReplies($bot);
         $bot->sendDocument(
             InputFile::make(fopen($templatePath, 'r')),
             caption: __('bot.md_template_caption', [
@@ -239,7 +245,7 @@ class CreateManagementDocument extends Conversation
             ], $lang),
             parse_mode: 'HTML'
         );
-        $bot->sendMessage(__('bot.md_upload_prompt', [], $lang), parse_mode: 'HTML', reply_markup: $this->cancelButton($bot));
+        $this->sendConversationMessage($bot, __('bot.md_upload_prompt', [], $lang), parse_mode: 'HTML', reply_markup: $this->cancelButton($bot));
         $this->next('handleUpload');
     }
 
@@ -250,22 +256,24 @@ class CreateManagementDocument extends Conversation
         }
         $lang = BotLang::getLang($bot);
         $document = $bot->message()?->document;
-        $extension = strtolower(pathinfo($document?->file_name ?? '', PATHINFO_EXTENSION));
+        $extension = strtolower(pathinfo($document->file_name ?? '', PATHINFO_EXTENSION));
 
         if (! $document || $extension !== 'docx') {
-            $bot->sendMessage(__('bot.md_docx_only', [], $lang), parse_mode: 'HTML');
+            $this->sendConversationMessage($bot, __('bot.md_docx_only', [], $lang), parse_mode: 'HTML');
 
             return;
         }
 
         $maxBytes = config('management_documents.max_upload_kb') * 1024;
         if (($document->file_size ?? 0) > $maxBytes) {
-            $bot->sendMessage(__('bot.md_file_too_large', ['mb' => (int) ceil($maxBytes / 1048576)], $lang));
+            $this->sendConversationMessage($bot, __('bot.md_file_too_large', ['mb' => (int) ceil($maxBytes / 1048576)], $lang));
 
             return;
         }
 
-        $bot->sendMessage(__('bot.md_processing', [], $lang));
+        $this->sendConversationMessage($bot, __('bot.md_processing', [], $lang));
+        // Show «processing» before the slow PDF conversion and the preview file.
+        $this->deliverConversationReplies($bot);
 
         $stored = null;
         $previewPath = null;
@@ -279,7 +287,7 @@ class CreateManagementDocument extends Conversation
             $previewPath = $service->createPreview($stored['path'], $service->previewSystemValues(
                 $this->documentKind ?? 'order',
                 $this->title ?? '',
-                $project?->name ?? '—',
+                $project->name ?? '—',
                 $this->effectiveDateMode ?? 'approval_date',
                 $this->effectiveDate ? Carbon::parse($this->effectiveDate) : null
             ));
@@ -309,10 +317,10 @@ class CreateManagementDocument extends Conversation
                 $previewPath,
             ]);
             Log::error('Management document upload failed', ['exception_type' => get_class($e)]);
-            $message = str_contains($e->getMessage(), 'шаблон') || str_contains($e->getMessage(), 'незаполненные')
+            $message = $e instanceof \App\Exceptions\InvalidManagementTemplate
                 ? __('bot.md_template_invalid', [], $lang)
                 : __('bot.md_conversion_failed', [], $lang);
-            $bot->sendMessage($message, parse_mode: 'HTML');
+            $this->sendConversationMessage($bot, $message, parse_mode: 'HTML');
         }
     }
 
@@ -323,7 +331,7 @@ class CreateManagementDocument extends Conversation
             if ($this->isCancelled($bot)) {
                 return;
             }
-            $bot->sendMessage(__('bot.select_from_btns', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.select_from_btns', [], $lang));
 
             return;
         }
@@ -333,8 +341,8 @@ class CreateManagementDocument extends Conversation
             return;
         }
         if ($data === 'md_preview:replace') {
-            $bot->answerCallbackQuery();
-            $bot->sendMessage(__('bot.md_upload_prompt', [], $lang), parse_mode: 'HTML');
+            $this->acknowledgeCallback($bot);
+            $this->sendConversationMessage($bot, __('bot.md_upload_prompt', [], $lang), parse_mode: 'HTML');
             $this->next('handleUpload');
 
             return;
@@ -343,7 +351,7 @@ class CreateManagementDocument extends Conversation
             return;
         }
 
-        $bot->answerCallbackQuery();
+        $this->acknowledgeCallback($bot);
         $this->sendApproversKeyboard($bot);
     }
 
@@ -354,7 +362,7 @@ class CreateManagementDocument extends Conversation
         $approvers = app(\App\Services\ManagementDocumentCreation::class)->signers($this->projectId, $author->id)->whereNotIn('id', $this->approvers);
 
         if ($approvers->isEmpty() && empty($this->approvers)) {
-            $bot->sendMessage(__('bot.md_no_signers', [], $lang), parse_mode: 'HTML');
+            $this->sendConversationMessage($bot, __('bot.md_no_signers', [], $lang), parse_mode: 'HTML');
             $this->finish($bot);
 
             return;
@@ -376,10 +384,11 @@ class CreateManagementDocument extends Conversation
         $selected = '';
         foreach ($this->approvers as $index => $id) {
             $user = User::find($id);
-            $selected .= '\n'.($index + 1).'. '.($user?->full_name ?? '—');
+            $selected .= "\n".($index + 1).'. '.e($user->full_name ?? '—');
         }
 
-        $bot->sendMessage(
+        $this->sendConversationMessage(
+            $bot,
             __('bot.md_select_signer', ['level' => count($this->approvers) + 1, 'selected' => $selected], $lang),
             parse_mode: 'HTML',
             reply_markup: $keyboard
@@ -394,7 +403,7 @@ class CreateManagementDocument extends Conversation
             if ($this->isCancelled($bot)) {
                 return;
             }
-            $bot->sendMessage(__('bot.select_from_btns', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.select_from_btns', [], $lang));
 
             return;
         }
@@ -404,7 +413,7 @@ class CreateManagementDocument extends Conversation
             return;
         }
         $value = explode(':', $data)[1];
-        $bot->answerCallbackQuery();
+        $this->acknowledgeCallback($bot);
 
         if ($value === 'done') {
             if (empty($this->approvers)) {
@@ -418,7 +427,7 @@ class CreateManagementDocument extends Conversation
         $id = (int) $value;
         $eligible = $this->allowedSignerIds()->contains($id);
         if (! $eligible || in_array($id, $this->approvers, true)) {
-            $bot->sendMessage(__('bot.md_signer_invalid', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.md_signer_invalid', [], $lang));
             $this->sendApproversKeyboard($bot);
 
             return;
@@ -437,7 +446,7 @@ class CreateManagementDocument extends Conversation
         $message = __('bot.md_summary', [
             'kind' => $service->kindLabel($this->documentKind),
             'title' => htmlspecialchars($this->title ?? ''),
-            'project' => htmlspecialchars($project?->name ?? '—'),
+            'project' => htmlspecialchars($project->name ?? '—'),
             'effective_date' => $service->effectiveDateLabel(
                 $this->effectiveDateMode,
                 $this->effectiveDate ? Carbon::parse($this->effectiveDate) : null
@@ -449,30 +458,37 @@ class CreateManagementDocument extends Conversation
             $role = $index === count($this->approvers) - 1
                 ? __('bot.md_role_final', [], $lang)
                 : __('bot.md_role_approver', [], $lang);
-            $message .= ($index + 1).'. '.htmlspecialchars($user?->full_name ?? '—')." — {$role}\n";
+            $message .= ($index + 1).'. '.htmlspecialchars($user->full_name ?? '—')." — {$role}\n";
         }
 
+        $this->confirmationCallback = 'md_create:confirm:'.bin2hex(random_bytes(12));
+        $this->submissionKey ??= (string) \Illuminate\Support\Str::uuid();
         $keyboard = InlineKeyboardMarkup::make()->addRow(
-            InlineKeyboardButton::make(__('bot.md_create_confirm', [], $lang), callback_data: 'md_create:confirm'),
+            InlineKeyboardButton::make(__('bot.md_create_confirm', [], $lang), callback_data: $this->confirmationCallback),
             InlineKeyboardButton::make(__('bot.app_cancel_btn', [], $lang), callback_data: 'global:cancel')
         );
 
-        $bot->sendMessage($message, parse_mode: 'HTML', reply_markup: $keyboard);
-        $this->submissionKey ??= (string) \Illuminate\Support\Str::uuid();
         $this->next('handleConfirm');
+        $this->sendConversationMessage($bot, $message, parse_mode: 'HTML', reply_markup: $keyboard);
     }
 
     public function handleConfirm(Nutgram $bot): void
     {
-        if (! $bot->isCallbackQuery() || $bot->callbackQuery()->data !== 'md_create:confirm') {
-            return;
-        }
-        $bot->answerCallbackQuery();
-        if (! $this->submissionKey) {
-            $bot->sendMessage('Обновите предпросмотр документа перед подтверждением.');
+        if (! $bot->isCallbackQuery()) {
+            $this->isCancelled($bot);
 
             return;
         }
+        $data = $bot->callbackQuery()->data ?? '';
+        if (! str_starts_with($data, 'md_create:confirm')) {
+            return;
+        }
+        if ($this->confirmationCallback === null || ! $this->submissionKey || ! hash_equals($this->confirmationCallback, $data)) {
+            $this->acknowledgeCallback($bot, text: __('bot.cb_creation_button_expired', [], BotLang::getLang($bot)), show_alert: true);
+
+            return;
+        }
+        $this->acknowledgeCallback($bot);
         try {
             $actor = User::where('telegram_id', $bot->userId())->firstOrFail();
             $request = app(\App\Services\ManagementDocumentCreation::class)->createFrozen($actor, [
@@ -482,36 +498,29 @@ class CreateManagementDocument extends Conversation
             ], (string) $this->sourceDocxPath, (string) $this->previewPdfPath, $this->submissionKey);
         } catch (\Throwable $e) {
             Log::warning('Management document submission failed', ['user_id' => $actor->id ?? null]);
-            $bot->sendMessage('Не удалось сохранить документ. Проверьте проект, подписи и предпросмотр.');
+            $this->sendConversationMessage($bot, app(\App\Services\TelegramOperationErrors::class)->message($e, 'bot.md_save_failed', $actor->lang ?? 'ru', 'document.create'));
 
             return;
         }
         $this->end();
-        $bot->sendMessage(__('bot.md_created', ['id' => $request->id], $actor->lang ?? 'ru'), parse_mode: 'HTML', reply_markup: Menu::main($actor));
+        $this->sendConversationMessage($bot, __('bot.md_created', ['id' => $request->id], $actor->lang ?? 'ru'), parse_mode: 'HTML', reply_markup: Menu::main($actor));
     }
 
     protected function finish(Nutgram $bot): void
     {
         $user = User::where('telegram_id', $bot->userId())->first();
         if ($user) {
-            $bot->sendMessage(__('bot.main_menu_label', [], $user->lang ?? 'ru'), reply_markup: Menu::main($user));
+            $this->sendConversationMessage($bot, __('bot.main_menu_label', [], $user->lang ?? 'ru'), reply_markup: Menu::main($user));
         }
         $this->end();
     }
 
-    protected function availableProjectsForUser(User $user): \Illuminate\Support\Collection
+    protected function closing(Nutgram $bot): void
     {
-        return in_array($user->role, ['admin', 'superadmin'], true)
-            ? Project::where('is_active', true)->get()
-            : $user->projects()->where('projects.is_active', true)->get();
-    }
-
-    protected function eligibleSignersQuery()
-    {
-        return User::query()
-            ->where('account_status', 'approved')->where('is_active', true)
-            ->whereNotNull('signature_path')
-            ->whereHas('roleRelation', fn ($q) => $q->whereIn('name', ['admin', 'approver', 'supplier', 'superadmin']));
+        $paths = [$this->sourceDocxPath, $this->previewPdfPath];
+        if (array_filter($paths) !== []) {
+            app(\App\Services\DraftFileCleanup::class)->afterCommit($paths);
+        }
     }
 
     protected function allowedSignerIds(): \Illuminate\Support\Collection

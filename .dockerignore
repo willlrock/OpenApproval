@@ -27,6 +27,10 @@ docker-compose.yml
 auth.json
 .codex
 .agents
+AGENTS.md
+.serena
+TZ_Task_Tracker*.md
+docs/archive
 .local
 .cache
 .npm

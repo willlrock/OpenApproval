@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Link, router, useForm, usePage } from '@inertiajs/vue3';
+import { Head, Link, router, useForm, usePage } from '@inertiajs/vue3';
 import { useResizeObserver } from '@vueuse/core';
 import {
     FileText,
@@ -48,8 +48,28 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { useRequestApprovers } from '@/composables/useRequestApprovers';
 import AppLayout from '@/layouts/AppLayout.vue';
+import { formatCount } from '@/lib/formatCount';
+import { RequestStatus } from '@/lib/requestLabels';
+import { requestListBreadcrumbs } from '@/lib/requestLists';
 import { formatMoney as formatNumber } from '@/lib/requestPresentation';
+import {
+    copy as submissionCopyRoute,
+    revise as submissionReviseRoute,
+} from '@/routes/request-submissions';
+import {
+    addApprover as requestAddApproverRoute,
+    approve as requestApproveRoute,
+    deleteMethod as requestDeleteRoute,
+    detail as requestDetailRoute,
+    exportItems as requestExportItemsRoute,
+    history as requestHistoryRoute,
+    reject as requestRejectRoute,
+    requestChanges as requestChangesRoute,
+} from '@/routes/requests';
+import { edit as approvalRouteEditRoute } from '@/routes/requests/approval-route';
+import { attach as supplierAttachRoute } from '@/routes/suppliers';
 import type { BreadcrumbItem } from '@/types';
 
 import type {
@@ -79,14 +99,19 @@ const rejectDialog = ref(false);
 const rejectForm = useForm({ reason: '', revision: props.request.revision });
 
 const approveDialog = ref(false);
-const approveForm = useForm({ comment: '', revision: props.request.revision });
+const approveForm = useForm({
+    comment: '',
+    revision: props.request.revision,
+    confirm_past_date: false,
+    past_date_reason: '',
+});
 
 function approveRequest() {
     approveDialog.value = true;
 }
 
 function submitApprove() {
-    approveForm.post(`/dashboard/requests/${props.request.id}/approve`, {
+    approveForm.post(requestApproveRoute(props.request.id).url, {
         preserveScroll: true,
         onSuccess: () => {
             approveDialog.value = false;
@@ -96,7 +121,7 @@ function submitApprove() {
 }
 
 function submitReject() {
-    rejectForm.post(`/dashboard/requests/${props.request.id}/reject`, {
+    rejectForm.post(requestRejectRoute(props.request.id).url, {
         onSuccess: () => {
             rejectDialog.value = false;
             rejectForm.reset();
@@ -106,14 +131,24 @@ function submitReject() {
 
 // Delete (applicant's own non-approved request, or any non-approved for admins)
 const deleteDialog = ref(false);
-const deleting = ref(false);
+const deleteForm = useForm({});
+const deleting = computed(() => deleteForm.processing);
+
+function openDelete() {
+    if (deleting.value) return;
+    deleteForm.clearErrors();
+    deleteDialog.value = true;
+}
 
 function submitDelete() {
-    deleting.value = true;
-    router.delete(`/dashboard/requests/${props.request.id}`, {
-        onFinish: () => {
-            deleting.value = false;
+    if (deleting.value) return;
+    deleteForm.delete(requestDeleteRoute(props.request.id).url, {
+        onSuccess: () => {
             deleteDialog.value = false;
+        },
+        onError: async () => {
+            await nextTick();
+            document.getElementById('request-delete-errors')?.focus();
         },
     });
 }
@@ -124,48 +159,25 @@ const addApproverForm = useForm({
     approver_id: null as number | null,
     revision: props.request.revision,
 });
-const availableApprovers = ref<
-    { id: number; name: string; title: string | null }[]
->([]);
-const loadingApprovers = ref(false);
-const approversLoadError = ref(false);
+const {
+    approvers: availableApprovers,
+    loading: loadingApprovers,
+    error: approversLoadError,
+    load: loadAddableApprovers,
+} = useRequestApprovers(() => props.request.id, 'add');
 
-const isLastLevel = computed(
-    () =>
-        props.request.can_approve &&
-        props.request.expected_approval_level !== null &&
-        props.request.expected_approval_level ===
-            props.request.approvals.length,
-);
-
-async function openAddApproverDialog() {
+function openAddApproverDialog() {
     addApproverDialog.value = true;
-    if (availableApprovers.value.length) return;
-    loadingApprovers.value = true;
-    approversLoadError.value = false;
-    try {
-        const res = await fetch(
-            `/supply/approvers?request_id=${props.request.id}`,
-        );
-        if (!res.ok) throw new Error('Не удалось загрузить согласующих');
-        availableApprovers.value = await res.json();
-    } catch {
-        approversLoadError.value = true;
-    } finally {
-        loadingApprovers.value = false;
-    }
+    void loadAddableApprovers();
 }
 
 function submitAddApprover() {
-    addApproverForm.post(
-        `/dashboard/requests/${props.request.id}/add-approver`,
-        {
-            onSuccess: () => {
-                addApproverDialog.value = false;
-                addApproverForm.reset();
-            },
+    addApproverForm.post(requestAddApproverRoute(props.request.id).url, {
+        onSuccess: () => {
+            addApproverDialog.value = false;
+            addApproverForm.reset();
         },
-    );
+    });
 }
 
 // Attach supplier
@@ -177,7 +189,7 @@ const attachForm = useForm({
 });
 
 function attachSupplier() {
-    attachForm.post(`/dashboard/requests/${props.request.id}/attach-supplier`, {
+    attachForm.post(supplierAttachRoute(props.request.id).url, {
         onSuccess: () => {
             attachSupplierDialog.value = false;
             attachForm.reset();
@@ -185,11 +197,13 @@ function attachSupplier() {
     });
 }
 
+// The card continues the trail of the list it was opened from, so the sidebar
+// keeps that list highlighted.
 const breadcrumbs: BreadcrumbItem[] = [
-    { title: 'Заявки', href: props.back_url },
+    ...requestListBreadcrumbs(props.back_url),
     {
         title: `#${props.request.id}`,
-        href: `/dashboard/requests/${props.request.id}`,
+        href: requestDetailRoute(props.request.id).url,
     },
 ];
 
@@ -269,13 +283,25 @@ const sections = computed(() => [
 function changeSection(value: string | number) {
     if (String(value) === activeSection.value) return;
     router.get(
-        '/dashboard/requests/' + props.request.id,
+        requestDetailRoute(props.request.id).url,
         { section: String(value), back: props.back_url },
         { preserveState: true, preserveScroll: true, replace: true },
     );
 }
 
 const sectionNavigation = ref<HTMLElement | null>(null);
+// The tab strip scrolls without a scrollbar; a fade marks the side with more tabs.
+const sectionEdges = ref({ left: false, right: false });
+function updateSectionEdges() {
+    const navigation = sectionNavigation.value;
+    if (!navigation) return;
+    sectionEdges.value = {
+        left: navigation.scrollLeft > 1,
+        right:
+            navigation.scrollLeft + navigation.clientWidth <
+            navigation.scrollWidth - 1,
+    };
+}
 async function revealActiveSection() {
     await nextTick();
     const navigation = sectionNavigation.value;
@@ -289,36 +315,24 @@ async function revealActiveSection() {
         navigation.scrollLeft += tab.left - container.left;
     else if (tab.right > container.right)
         navigation.scrollLeft += tab.right - container.right;
+    updateSectionEdges();
 }
 watch(activeSection, revealActiveSection);
 useResizeObserver(sectionNavigation, revealActiveSection);
 </script>
 
 <template>
+    <Head :title="`Заявка №${request.id}`" />
     <AppLayout :breadcrumbs="breadcrumbs">
         <AppPage width="detail">
-            <div
-                v-if="request.status === 'approval_paused'"
-                role="status"
-                class="rounded-lg border border-amber-300 bg-amber-50 p-4 text-amber-950"
-            >
-                <p class="font-semibold">Согласование приостановлено</p>
-                <p v-for="person in request.route_unavailable" :key="person.id">
-                    Согласующий {{ person.name }} больше недоступен.
-                </p>
-                <p>
-                    Для продолжения ответственный или уполномоченный
-                    администратор должен изменить согласующих и отправить заявку
-                    на повторное согласование.
-                </p>
-            </div>
             <RequestOverview
                 :id="request.id"
                 :name="request.name"
                 :type="request.type"
                 :status="request.status"
                 :stage="
-                    request.status === 'approved' && request.can_manage_payments
+                    request.status === RequestStatus.APPROVED &&
+                    request.can_manage_payments
                         ? 'finance'
                         : activeSection === 'supply'
                           ? 'supply'
@@ -343,6 +357,21 @@ useResizeObserver(sectionNavigation, revealActiveSection);
                 :paid-amount="paidTotal"
                 :description="request.description"
             >
+                <template
+                    v-if="request.status === RequestStatus.APPROVAL_PAUSED"
+                    #status-details
+                >
+                    <p
+                        v-for="person in request.route_unavailable"
+                        :key="person.id"
+                    >
+                        Согласующий {{ person.name }} больше недоступен.
+                    </p>
+                    <p class="text-xs">
+                        Изменить согласующих может ответственный или
+                        уполномоченный администратор.
+                    </p>
+                </template>
                 <template v-if="request.can_approve" #status-action>
                     <div class="flex flex-wrap gap-2">
                         <Button
@@ -362,7 +391,7 @@ useResizeObserver(sectionNavigation, revealActiveSection);
                 </template>
                 <template
                     v-else-if="
-                        request.status === 'approved' &&
+                        request.status === RequestStatus.APPROVED &&
                         request.can_manage_payments &&
                         activeSection !== 'payments'
                     "
@@ -385,13 +414,13 @@ useResizeObserver(sectionNavigation, revealActiveSection);
                 <template #actions>
                     <Link
                         v-if="request.can_recover_route"
-                        :href="`/requests/${request.id}/approval-route`"
-                        class="inline-flex min-h-9 items-center rounded-md bg-primary px-3 text-sm text-primary-foreground"
+                        :href="approvalRouteEditRoute(request.id).url"
+                        class="inline-flex min-h-11 items-center rounded-md bg-primary px-3 text-sm text-primary-foreground"
                         >Изменить согласующих</Link
                     >
                     <Link
                         :href="back_url"
-                        class="inline-flex min-h-9 items-center gap-2 rounded-md px-2 text-sm text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+                        class="inline-flex min-h-11 items-center gap-2 rounded-md px-2 text-sm text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
                         ><ArrowLeft class="size-4" />К списку</Link
                     >
                     <Button
@@ -400,9 +429,7 @@ useResizeObserver(sectionNavigation, revealActiveSection);
                         :disabled="reviseForm.processing"
                         @click="
                             reviseForm.post(
-                                '/request-submissions/' +
-                                    request.id +
-                                    '/revise',
+                                submissionReviseRoute(request.id).url,
                             )
                         "
                     >
@@ -415,9 +442,7 @@ useResizeObserver(sectionNavigation, revealActiveSection);
                         :disabled="copyForm.processing"
                         title="Откроется новый черновик. Исходная заявка сохранится."
                         @click="
-                            copyForm.post(
-                                '/request-submissions/' + request.id + '/copy',
-                            )
+                            copyForm.post(submissionCopyRoute(request.id).url)
                         "
                     >
                         <Copy class="h-4 w-4" /> Создать копию
@@ -428,39 +453,39 @@ useResizeObserver(sectionNavigation, revealActiveSection);
                         @click="revisionDialog = true"
                         >На доработку</Button
                     >
-                    <template v-if="request.can_approve">
-                        <Button
-                            v-if="
-                                isLastLevel &&
-                                request.type !== 'management_document'
-                            "
-                            variant="outline"
-                            class="gap-2"
-                            @click="openAddApproverDialog"
-                        >
-                            <UserPlus class="h-4 w-4" />
-                            Добавить согласующего
-                        </Button>
-                    </template>
-                    <a
+                    <Button
+                        v-if="request.can_add_approver"
+                        variant="outline"
+                        class="gap-2"
+                        @click="openAddApproverDialog"
+                    >
+                        <UserPlus class="h-4 w-4" />
+                        Добавить согласующего
+                    </Button>
+                    <Button
                         v-if="request.items && request.items.length > 0"
-                        :href="`/dashboard/requests/${request.id}/export-items`"
+                        variant="outline"
+                        class="gap-2"
+                        as-child
                     >
-                        <Button variant="outline" class="gap-2">
-                            <FileDown class="h-4 w-4" />
-                            Excel
-                        </Button>
-                    </a>
-                    <a
+                        <a :href="requestExportItemsRoute(request.id).url">
+                            <FileDown class="h-4 w-4" />Excel
+                        </a>
+                    </Button>
+                    <Button
                         v-if="request.document_preview_url"
-                        :href="request.document_preview_url"
-                        target="_blank"
+                        variant="outline"
+                        class="gap-2"
+                        as-child
                     >
-                        <Button variant="outline" class="gap-2">
-                            <FileDown class="h-4 w-4" />
-                            Версия на подпись
-                        </Button>
-                    </a>
+                        <a
+                            :href="request.document_preview_url"
+                            target="_blank"
+                            rel="noopener"
+                        >
+                            <FileDown class="h-4 w-4" />Версия на подпись
+                        </a>
+                    </Button>
                     <DropdownMenu v-if="request.can_delete">
                         <DropdownMenuTrigger as-child>
                             <Button
@@ -474,7 +499,7 @@ useResizeObserver(sectionNavigation, revealActiveSection);
                         <DropdownMenuContent align="end">
                             <DropdownMenuItem
                                 variant="destructive"
-                                @select="deleteDialog = true"
+                                @select="openDelete"
                             >
                                 <Trash2 class="h-4 w-4" />
                                 Удалить заявку
@@ -489,7 +514,7 @@ useResizeObserver(sectionNavigation, revealActiveSection);
             >
                 Создана на основе
                 <Link
-                    :href="'/dashboard/requests/' + request.source_id"
+                    :href="requestDetailRoute(request.source_id).url"
                     class="underline"
                     >заявки №{{ request.source_id }}</Link
                 >
@@ -498,27 +523,40 @@ useResizeObserver(sectionNavigation, revealActiveSection);
                 :model-value="activeSection"
                 @update:model-value="changeSection"
             >
-                <div
-                    ref="sectionNavigation"
-                    class="mb-6 max-w-full overflow-x-auto border-b border-border"
-                >
-                    <TabsList
-                        aria-label="Разделы заявки"
-                        class="flex w-max min-w-full gap-1"
+                <div class="relative mb-6">
+                    <div
+                        ref="sectionNavigation"
+                        class="max-w-full overflow-x-auto border-b border-border [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                        @scroll.passive="updateSectionEdges"
                     >
-                        <TabsTrigger
-                            v-for="section in sections"
-                            :key="section.id"
-                            :value="section.id"
-                            class="inline-flex min-h-12 shrink-0 items-center gap-2 border-b-2 border-transparent px-4 text-sm font-medium text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring data-[state=active]:border-foreground data-[state=active]:text-foreground"
-                            >{{ section.label
-                            }}<span
-                                v-if="section.count"
-                                class="rounded-md bg-muted px-1.5 py-0.5 text-xs tabular-nums"
-                                >{{ section.count }}</span
-                            ></TabsTrigger
+                        <TabsList
+                            aria-label="Разделы заявки"
+                            class="flex w-max min-w-full gap-1"
                         >
-                    </TabsList>
+                            <TabsTrigger
+                                v-for="section in sections"
+                                :key="section.id"
+                                :value="section.id"
+                                class="inline-flex min-h-12 shrink-0 items-center gap-2 border-b-2 border-transparent px-4 text-sm font-medium text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring data-[state=active]:border-foreground data-[state=active]:text-foreground"
+                                >{{ section.label
+                                }}<span
+                                    v-if="section.count"
+                                    class="rounded-md bg-muted px-1.5 py-0.5 text-xs tabular-nums"
+                                    >{{ section.count }}</span
+                                ></TabsTrigger
+                            >
+                        </TabsList>
+                    </div>
+                    <span
+                        v-show="sectionEdges.left"
+                        class="pointer-events-none absolute top-0 bottom-px left-0 w-10 bg-linear-to-r from-background to-transparent"
+                        aria-hidden="true"
+                    />
+                    <span
+                        v-show="sectionEdges.right"
+                        class="pointer-events-none absolute top-0 right-0 bottom-px w-10 bg-linear-to-l from-background to-transparent"
+                        aria-hidden="true"
+                    />
                 </div>
                 <TabsContent
                     value="overview"
@@ -546,7 +584,13 @@ useResizeObserver(sectionNavigation, revealActiveSection);
                                     ).length
                                 }}
                                 из
-                                {{ request.approvals.length }} решений</span
+                                {{
+                                    formatCount(request.approvals.length, [
+                                        'решения',
+                                        'решений',
+                                        'решений',
+                                    ])
+                                }}</span
                             >
                         </button>
                         <button
@@ -788,7 +832,8 @@ useResizeObserver(sectionNavigation, revealActiveSection);
                                         "
                                         class="mt-2"
                                     >
-                                        <span class="text-xs text-amber-600"
+                                        <span
+                                            class="text-xs text-amber-700 dark:text-amber-400"
                                             >Не верифицирован (новый)</span
                                         >
                                         <Button
@@ -940,7 +985,7 @@ useResizeObserver(sectionNavigation, revealActiveSection);
                                                 <div
                                                     v-if="
                                                         request.status ===
-                                                            'pending_approval' &&
+                                                            RequestStatus.PENDING_APPROVAL &&
                                                         request.expected_approval_level
                                                     "
                                                     class="flex justify-between"
@@ -951,7 +996,7 @@ useResizeObserver(sectionNavigation, revealActiveSection);
                                                         Уровень
                                                     </dt>
                                                     <dd
-                                                        class="font-medium text-amber-600 dark:text-amber-400"
+                                                        class="font-medium text-amber-700 dark:text-amber-400"
                                                     >
                                                         {{
                                                             request.expected_approval_level
@@ -1134,7 +1179,7 @@ useResizeObserver(sectionNavigation, revealActiveSection);
                             </p>
                         </div>
                         <Link
-                            :href="'/requests/' + request.id + '/history'"
+                            :href="requestHistoryRoute(request.id).url"
                             class="inline-flex min-h-10 items-center rounded-md border border-border px-3 text-sm font-medium hover:bg-muted"
                             >История изменений</Link
                         >
@@ -1151,8 +1196,23 @@ useResizeObserver(sectionNavigation, revealActiveSection);
                             :href="request.pdf_url"
                             target="_blank"
                             class="inline-flex min-h-10 items-center gap-2 rounded-md border border-border px-3 text-sm hover:bg-muted"
-                            ><FileDown class="size-4" />Скачать протокол PDF</a
+                            ><FileDown class="size-4" />{{
+                                request.protocol_updating
+                                    ? 'Предыдущий протокол PDF'
+                                    : 'Скачать итоговый PDF'
+                            }}</a
                         >
+                        <p
+                            v-if="
+                                request.protocol_updating ||
+                                (request.type === 'management_document' &&
+                                    request.status === RequestStatus.APPROVED &&
+                                    !request.pdf_url)
+                            "
+                            class="self-center text-sm text-muted-foreground"
+                        >
+                            Итоговый PDF готовится
+                        </p>
                     </div>
                     <Card v-if="request.attachments.length">
                         <CardHeader>
@@ -1166,7 +1226,7 @@ useResizeObserver(sectionNavigation, revealActiveSection);
                                 <a
                                     v-for="att in request.attachments"
                                     :key="att.id"
-                                    :href="`/dashboard/requests/${request.id}/attachments/${att.id}/download`"
+                                    :href="att.url"
                                     class="flex cursor-pointer items-center gap-2 rounded-lg bg-muted p-2 transition-colors hover:bg-muted/80"
                                 >
                                     <FileText
@@ -1254,7 +1314,7 @@ useResizeObserver(sectionNavigation, revealActiveSection);
                         "
                         @click="
                             revisionForm.post(
-                                '/requests/' + request.id + '/request-changes',
+                                requestChangesRoute(request.id).url,
                                 { onSuccess: () => (revisionDialog = false) },
                             )
                         "
@@ -1293,6 +1353,35 @@ useResizeObserver(sectionNavigation, revealActiveSection);
                             class="mt-1 flex w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:outline-none"
                         />
                     </FormField>
+                    <div
+                        v-if="
+                            request.past_date_confirmation ||
+                            approveForm.errors.past_date_reason
+                        "
+                        class="space-y-2"
+                    >
+                        <label class="flex items-center gap-2">
+                            <input
+                                v-model="approveForm.confirm_past_date"
+                                type="checkbox"
+                            />
+                            Подтверждаю прошедшую дату вступления в силу
+                        </label>
+                        <FormField
+                            id="approve-past-date"
+                            label="Причина"
+                            :error="approveForm.errors.past_date_reason"
+                            v-slot="{ attrs }"
+                        >
+                            <textarea
+                                v-model="approveForm.past_date_reason"
+                                v-bind="attrs"
+                                maxlength="1000"
+                                class="w-full rounded-md border bg-background p-2"
+                                rows="2"
+                            />
+                        </FormField>
+                    </div>
                 </div>
                 <template #actions>
                     <Button variant="outline" @click="approveDialog = false"
@@ -1358,8 +1447,15 @@ useResizeObserver(sectionNavigation, revealActiveSection);
         </Dialog>
 
         <!-- Delete Dialog -->
-        <Dialog :open="deleteDialog" @update:open="deleteDialog = $event">
+        <Dialog
+            :open="deleteDialog"
+            @update:open="!deleting && (deleteDialog = $event)"
+        >
             <FormDialog
+                :errors="deleteForm.errors"
+                summary-id="request-delete-errors"
+                @escape-key-down="deleting && $event.preventDefault()"
+                @interact-outside="deleting && $event.preventDefault()"
                 ><template #header
                     ><DialogHeader>
                         <DialogTitle
@@ -1370,13 +1466,17 @@ useResizeObserver(sectionNavigation, revealActiveSection);
                 <DialogDescription>
                     Заявка будет скрыта из рабочих списков. Администратор сможет
                     восстановить её вместе с позициями, решениями и файлами.
-                    <span v-if="request.status === 'pending_approval'"
+                    <span
+                        v-if="request.status === RequestStatus.PENDING_APPROVAL"
                         >Текущий согласующий получит уведомление об отзыве
                         заявки.</span
                     >
                 </DialogDescription>
                 <template #actions>
-                    <Button variant="outline" @click="deleteDialog = false"
+                    <Button
+                        variant="outline"
+                        :disabled="deleting"
+                        @click="deleteDialog = false"
                         >Отмена</Button
                     >
                     <ActionButton
@@ -1462,7 +1562,7 @@ useResizeObserver(sectionNavigation, revealActiveSection);
                         v-if="addApproverForm.errors.approver_id"
                         id="add-approver-error"
                         role="alert"
-                        class="text-xs text-red-500"
+                        class="text-xs text-red-700 dark:text-red-400"
                     >
                         {{ addApproverForm.errors.approver_id }}
                     </p>

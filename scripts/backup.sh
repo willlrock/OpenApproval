@@ -3,7 +3,18 @@
 set -euo pipefail
 source "$(dirname "$0")/operations-common.sh"
 mode=${1:---daily}
-case "$mode" in --daily|--online-deploy|--during-deploy|--check-space) ;; *) echo 'Unknown backup mode.' >&2; exit 2 ;; esac
+case "$mode" in --daily|--scheduled-daily|--online-deploy|--during-deploy|--check-space) ;; *) echo 'Unknown backup mode.' >&2; exit 2 ;; esac
+# Settings are read once under the operations lock, before checking disk space.
+# The parser emits numeric values only; application data is never sourced/evaluated.
+settings=$(python3 "$(dirname "$0")/backup-settings.py" "$APP_DIR/storage/app/private/operations/backup-settings.json" "$BACKUP_ROOT/.daily-schedule-date")
+read -r keep_daily keep_deploy min_free attempts scheduled_due scheduled_day <<< "$settings"
+[ "$keep_daily" = - ] || BACKUP_KEEP_DAILY=$keep_daily
+[ "$keep_deploy" = - ] || BACKUP_KEEP_DEPLOY=$keep_deploy
+# Consumed by check_backup_space in the sourced operations library.
+# shellcheck disable=SC2034
+[ "$min_free" = - ] || BACKUP_MIN_FREE_MB=$min_free
+[ "$attempts" = - ] || BACKUP_ONLINE_ATTEMPTS=$attempts
+if [ "$mode" = --scheduled-daily ] && [ "$scheduled_due" != 1 ]; then exit 0; fi
 check_backup_space
 [ "$mode" != --check-space ] || exit 0
 mkdir -p "$BACKUP_ROOT"
@@ -56,7 +67,7 @@ if [ -f "$APP_DIR/current/.release-sha" ]; then
 else
     git -c safe.directory="$APP_DIR" -C "$APP_DIR" rev-parse HEAD > "$snapshot/revision.txt"
 fi
-if [ "$mode" = --daily ]; then echo daily > "$snapshot/backup-kind.txt"; else echo deploy > "$snapshot/backup-kind.txt"; fi
+if [ "$mode" = --daily ] || [ "$mode" = --scheduled-daily ]; then echo daily > "$snapshot/backup-kind.txt"; else echo deploy > "$snapshot/backup-kind.txt"; fi
 echo files-v1 > "$snapshot/backup-format.txt"
 (cd "$snapshot"; sha256sum database.dump environment.env revision.txt backup-kind.txt backup-format.txt > SHA256SUMS; find private -type f -print0 | sort -z | xargs -0 -r sha256sum >> SHA256SUMS; sha256sum --check --status SHA256SUMS)
 target="$BACKUP_ROOT/$(date -u +%Y%m%dT%H%M%SZ)-${snapshot##*-}"
@@ -80,4 +91,8 @@ for kind in daily deploy; do
         rm -rf -- "${snapshots[index]}"
     done
 done
+if [ "$mode" = --scheduled-daily ]; then
+    printf '%s\n' "$scheduled_day" > "$BACKUP_ROOT/.daily-schedule-date.tmp"
+    mv "$BACKUP_ROOT/.daily-schedule-date.tmp" "$BACKUP_ROOT/.daily-schedule-date"
+fi
 echo "Backup completed: $target"

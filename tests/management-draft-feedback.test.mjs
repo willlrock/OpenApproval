@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import { parse, compileScript } from '@vue/compiler-sfc';
 import ts from 'typescript';
 import * as Vue from 'vue';
+import { createAppModuleLoader } from './Support/app-modules.mjs';
 
 const require = createRequire(import.meta.url);
 const source = readFileSync(
@@ -27,10 +28,21 @@ const code = ts.transpileModule(script.content, {
 function editor(respond) {
     const calls = [],
         visits = [],
+        backups = new Map(),
         timers = new Map();
     let nextTimer = 0;
     const module = { exports: {} };
     const scope = Vue.effectScope();
+    const pageFetch = async (url, options) => {
+        calls.push({
+            url,
+            method: options.method,
+            body: JSON.parse(options.body),
+        });
+        return respond(url, options);
+    };
+    const pageDocument = { cookie: '' };
+    const appModules = createAppModuleLoader({ fetch: pageFetch, document: pageDocument });
     new Function(
         'require',
         'module',
@@ -38,37 +50,36 @@ function editor(respond) {
         'fetch',
         'document',
         'window',
+        'sessionStorage',
         'setTimeout',
         'clearTimeout',
         code,
     )(
         (name) => {
-            if (name === 'vue') return { ...Vue, onBeforeUnmount() {} };
+            if (name === 'vue') return { ...Vue, onBeforeUnmount() {}, onMounted() {} };
             if (name === '@inertiajs/vue3')
                 return {
+                    usePage: () => ({ props: { auth: { user: { id: 1 } } } }),
                     router: {
                         on: () => () => {},
                         visit: (url) => visits.push(url),
                     },
                 };
-            if (name.startsWith('@/')) return {};
+            if (name.startsWith('@/')) return appModules(name) ?? {};
             return require(name);
         },
         module,
         module.exports,
-        async (url, options) => {
-            calls.push({
-                url,
-                method: options.method,
-                body: JSON.parse(options.body),
-            });
-            return respond(url, options);
-        },
-        { cookie: '' },
+        pageFetch,
+        pageDocument,
         {
             addEventListener() {},
             removeEventListener() {},
             confirm: () => false,
+        },
+        {
+            setItem: (key, value) => backups.set(key, value),
+            removeItem: (key) => backups.delete(key),
         },
         (callback) => {
             timers.set(++nextTimer, callback);
@@ -100,6 +111,7 @@ function editor(respond) {
         state,
         calls,
         visits,
+        backups,
         dispose: () => scope.stop(),
         async autosave(title) {
             state.payload.value.title = title;
@@ -128,7 +140,7 @@ const deferred = () => {
 
 test('offline autosave preserves edits and version; explicit retry saves and clears feedback', async (t) => {
     let offline = true;
-    const { state, calls, autosave, dispose } = editor(async () => {
+    const { state, calls, autosave, backups, dispose } = editor(async () => {
         if (offline) throw new TypeError('Failed to fetch');
         return success({ version: 2 });
     });
@@ -137,6 +149,9 @@ test('offline autosave preserves edits and version; explicit retry saves and cle
     assert.equal(state.payload.value.title, 'Данные после обрыва связи');
     assert.equal(state.version.value, 1);
     assert.equal(state.dirty.value, true);
+    const saved = JSON.parse(backups.get('management-draft:1:test'));
+    assert.equal(saved.payload.title, 'Данные после обрыва связи');
+    assert.equal(saved.version, 1);
     assert.match(
         state.errors.value.join(' '),
         /Нет связи.*повторите сохранение/,
@@ -158,6 +173,7 @@ test('offline autosave preserves edits and version; explicit retry saves and cle
     );
     assert.equal(state.version.value, 2);
     assert.equal(state.dirty.value, false);
+    assert.equal(backups.size, 0);
     assert.deepEqual(state.errors.value, []);
     assert.equal(state.status.value, 'Сохранено');
     assert.equal(state.busy.value, false);

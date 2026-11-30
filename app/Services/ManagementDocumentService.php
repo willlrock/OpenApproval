@@ -5,12 +5,13 @@ namespace App\Services;
 use App\Models\ApprovalRequest;
 use App\Models\RequestApproval;
 use App\Models\User;
-use BaconQrCode\Renderer\Image\SvgImageBackEnd;
-use BaconQrCode\Renderer\ImageRenderer;
-use BaconQrCode\Renderer\RendererStyle\RendererStyle;
-use BaconQrCode\Writer;
+use App\Support\RequestStatus;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Carbon\CarbonInterface;
+use DOMDocument;
+use DOMElement;
+use DOMXPath;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
@@ -94,34 +95,58 @@ class ManagementDocumentService
 
     public function captureApplicantSignature(ApprovalRequest $request): void
     {
-        $request->loadMissing('applicant');
-        $snapshot = $this->copyUserSignature(
-            $request->applicant,
-            "management_documents/signatures/request_{$request->id}/applicant_".Str::uuid()
-        );
+        DB::transaction(function () use ($request) {
+            app(ApprovalWorkflowLock::class)->acquire();
+            $request->loadMissing('applicant');
+            $snapshot = $this->copyUserSignature(
+                $request->applicant,
+                "management_documents/signatures/request_{$request->id}/applicant_".Str::uuid()
+            );
 
-        $request->update([
-            'applicant_signature_snapshot_path' => $snapshot['path'],
-            'applicant_signature_sha256' => $snapshot['sha256'],
-        ]);
+            $request->update([
+                'applicant_signature_snapshot_path' => $snapshot['path'],
+                'applicant_signature_sha256' => $snapshot['sha256'],
+            ]);
+        });
     }
 
     public function captureSignature(RequestApproval $approval): void
     {
-        $approval->loadMissing('approver');
-        $snapshot = $this->copyUserSignature(
-            $approval->approver,
-            "management_documents/signatures/request_{$approval->approval_request_id}/".
-                "level_{$approval->level}_".Str::uuid()
-        );
+        DB::transaction(function () use ($approval) {
+            app(ApprovalWorkflowLock::class)->acquire();
+            $approval->loadMissing('approver');
+            $snapshot = $this->copyUserSignature(
+                $approval->approver,
+                "management_documents/signatures/request_{$approval->approval_request_id}/".
+                    "level_{$approval->level}_".Str::uuid()
+            );
 
-        $approval->update([
-            'signature_snapshot_path' => $snapshot['path'],
-            'signature_sha256' => $snapshot['sha256'],
-        ]);
+            $approval->update([
+                'signature_snapshot_path' => $snapshot['path'],
+                'signature_sha256' => $snapshot['sha256'],
+            ]);
+        });
     }
 
-    public function finalize(ApprovalRequest $request): string
+    public function requiresPastDateConfirmation(ApprovalRequest $request): bool
+    {
+        return $request->isManagementDocument() && $request->effective_date_mode === 'specific_date'
+            && $request->effective_date?->isBefore(today())
+            && ! $request->approvals()->where('level', '>', $request->expected_approval_level)->exists();
+    }
+
+    public function approve(ApprovalRequest $request): void
+    {
+        $this->assertFrozenDocument($request);
+        $request->update([
+            'document_number' => $request->document_number ?: $this->makeDocumentNumber($request),
+            'finalized_at' => $request->finalized_at ?? now(),
+            'status' => RequestStatus::APPROVED,
+        ]);
+        app(DocumentPublication::class)->prepare($request->fresh());
+    }
+
+    private function assertFrozenDocument(ApprovalRequest $request): void
     {
         $request->loadMissing(['project', 'applicant', 'approvals.approver']);
 
@@ -148,11 +173,20 @@ class ManagementDocumentService
                 "подписи уровня {$approval->level}"
             );
         }
+    }
+
+    public function finalize(ApprovalRequest $request): string
+    {
+        $this->assertFrozenDocument($request);
 
         $documentNumber = $request->document_number ?: $this->makeDocumentNumber($request);
-        $finalizedAt = now();
+        $finalizedAt = $request->finalized_at ?? now();
+        $snapshot = clone $request;
+        $snapshot->fill(['document_number' => $documentNumber, 'finalized_at' => $finalizedAt, 'status' => RequestStatus::APPROVED]);
+        $publications = app(DocumentPublication::class);
+        $publication = $publications->prepare($snapshot);
         $systemValues = $this->finalSystemValues($request, $documentNumber, $finalizedAt);
-        $qrData = $this->generateQrCode($request);
+        $qrData = $this->generateQrCode($request, $publication->code);
         $signatures = $this->collectSnapshotSignatures($request);
         $applicantSignature = $this->snapshotDataUri($request->applicant_signature_snapshot_path, $request->applicant_signature_sha256, $request->applicant?->signature_path);
 
@@ -171,8 +205,9 @@ class ManagementDocumentService
         file_put_contents($sheetPath, $approvalSheet->output());
 
         $sourcePath = Storage::disk('local')->path($request->source_docx_path);
-        $finalRelativePath = "management_documents/final/{$request->id}/v{$request->document_version}_final.pdf";
+        $finalRelativePath = "management_documents/final/{$request->id}/v{$request->document_version}_".Str::uuid().'.pdf';
         $finalPath = Storage::disk('local')->path($finalRelativePath);
+        $partialPath = $finalPath.'.partial';
         File::ensureDirectoryExists(dirname($finalPath));
 
         try {
@@ -184,26 +219,62 @@ class ManagementDocumentService
                 config('management_documents.pdfunite_binary'),
                 $bodyPath,
                 $sheetPath,
-                $finalPath,
+                $partialPath,
             ]);
             $process->setTimeout(config('management_documents.conversion_timeout'));
             $process->run();
 
-            if (! $process->isSuccessful() || ! is_file($finalPath) || filesize($finalPath) === 0) {
+            if (! $process->isSuccessful() || ! is_file($partialPath) || filesize($partialPath) === 0) {
                 throw new RuntimeException('Не удалось объединить документ с листом подписей. '.trim($process->getErrorOutput()));
             }
+            if (! File::move($partialPath, $finalPath)) {
+                throw new RuntimeException('Не удалось опубликовать итоговый PDF.');
+            }
+            \App\Support\TransactionalPrivateFile::deleteOnRollback($finalRelativePath);
         } finally {
+            if (is_file($partialPath)) {
+                File::delete($partialPath);
+            }
             File::deleteDirectory($workingDirectory);
         }
 
-        $request->update([
-            'document_number' => $documentNumber,
-            'finalized_at' => $finalizedAt,
-            'pdf_url' => $finalRelativePath,
-            'status' => 'approved',
-        ]);
+        try {
+            $publications->publish($publication, $finalRelativePath);
+            $request->update([
+                'document_number' => $documentNumber,
+                'finalized_at' => $finalizedAt,
+                'pdf_url' => $finalRelativePath,
+                'status' => RequestStatus::APPROVED,
+            ]);
+        } catch (\Throwable $failure) {
+            Storage::disk('local')->delete($finalRelativePath);
+            throw $failure;
+        }
 
         return $finalRelativePath;
+    }
+
+    /**
+     * Download response for a management document the caller has already
+     * authorized. 'final' — the approved PDF, 'preview' — the preview,
+     * 'latest' — the approved PDF when it exists, otherwise the preview.
+     */
+    public function downloadResponse(ApprovalRequest $document, string $variant)
+    {
+        abort_unless($document->isManagementDocument(), 404);
+        $path = match ($variant) {
+            'final' => $document->status === RequestStatus::APPROVED ? $document->pdf_url : null,
+            'preview' => $document->preview_pdf_path,
+            default => $document->pdf_url ?: $document->preview_pdf_path,
+        };
+        abort_unless($path && Storage::disk('local')->exists($path), 404);
+        $name = match ($variant) {
+            'final' => "document_{$document->id}_approved.pdf",
+            'preview' => "document_{$document->id}_preview.pdf",
+            default => null,
+        };
+
+        return Storage::disk('local')->download($path, $name, ['Content-Type' => 'application/pdf']);
     }
 
     public function templatePath(?string $kind): string
@@ -254,13 +325,7 @@ class ManagementDocumentService
 
     public function effectiveDateLabel(?string $mode, ?CarbonInterface $date = null, ?CarbonInterface $approvalDate = null): string
     {
-        if ($mode === 'specific_date' && $date) {
-            return 'С '.$date->format('d.m.Y');
-        }
-
-        return $approvalDate
-            ? 'Со дня утверждения ('.$approvalDate->format('d.m.Y').')'
-            : 'Со дня утверждения';
+        return \App\Support\ManagementEffectiveDate::label($mode, $date, $approvalDate);
     }
 
     private function finalSystemValues(ApprovalRequest $request, string $documentNumber, CarbonInterface $finalizedAt): array
@@ -270,7 +335,7 @@ class ManagementDocumentService
             '{{DOCUMENT_NUMBER}}' => $documentNumber,
             '{{APPROVAL_DATE}}' => $finalizedAt->format('d.m.Y'),
             '{{DOCUMENT_TITLE}}' => $request->name,
-            '{{PROJECT}}' => $request->project?->name ?? '—',
+            '{{PROJECT}}' => $request->project->name ?? '—',
             '{{EFFECTIVE_DATE}}' => $this->effectiveDateLabel(
                 $request->effective_date_mode,
                 $request->effective_date,
@@ -287,7 +352,7 @@ class ManagementDocumentService
             }
         }
 
-        if (! copy($sourcePath, $outputPath)) {
+        if (! File::copy($sourcePath, $outputPath)) {
             throw new RuntimeException('Не удалось подготовить рабочую копию Word-файла.');
         }
 
@@ -297,8 +362,7 @@ class ManagementDocumentService
         }
 
         try {
-            $xmlEntries = [];
-            $allXml = '';
+            $found = [];
             for ($index = 0; $index < $zip->numFiles; $index++) {
                 $name = $zip->getNameIndex($index);
                 if (! preg_match('#^word/(document|header\d+|footer\d+)\.xml$#', $name)) {
@@ -308,28 +372,82 @@ class ManagementDocumentService
                 if ($xml === false) {
                     continue;
                 }
-                $xmlEntries[$name] = $xml;
-                $allXml .= $xml;
+                $zip->addFromString($name, $this->replaceWordFields($xml, $systemValues, $found));
             }
 
             foreach (self::SYSTEM_TOKENS as $token) {
-                if (! str_contains($allXml, $token)) {
-                    throw new RuntimeException('Используйте выданный ботом шаблон: отсутствует системное поле '.$token.'.');
+                if (! isset($found[$token])) {
+                    throw new \App\Exceptions\InvalidManagementTemplate('Используйте выданный шаблон: отсутствует системное поле '.$token.'.');
                 }
-            }
-            if (str_contains($allXml, '[[') || str_contains($allXml, ']]')) {
-                throw new RuntimeException('В шаблоне остались незаполненные поля. Замените весь текст в синих подсказках.');
-            }
-
-            foreach ($xmlEntries as $name => $xml) {
-                foreach ($systemValues as $token => $value) {
-                    $xml = str_replace($token, htmlspecialchars((string) $value, ENT_XML1 | ENT_QUOTES, 'UTF-8'), $xml);
-                }
-                $xml = preg_replace('/<w:highlight\b[^>]*\/>/u', '', $xml) ?? $xml;
-                $zip->addFromString($name, $xml);
             }
         } finally {
             $zip->close();
+        }
+    }
+
+    private function replaceWordFields(string $xml, array $values, array &$found): string
+    {
+        $document = new DOMDocument;
+        if (! $document->loadXML($xml, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING) || $document->doctype !== null) {
+            throw new RuntimeException('Word-файл содержит некорректный XML.');
+        }
+        $document->encoding = 'UTF-8';
+        $xpath = new DOMXPath($document);
+        $xpath->registerNamespace('w', 'http://schemas.openxmlformats.org/wordprocessingml/2006/main');
+        foreach ($xpath->query('//w:p') as $paragraph) {
+            $runs = [];
+            foreach ($xpath->query('.//w:t | .//w:tab | .//w:br | .//w:cr | .//w:drawing | .//w:fldChar', $paragraph) as $node) {
+                $parent = $xpath->query('ancestor::w:p[1]', $node)->item(0);
+                if ($parent !== $paragraph) {
+                    continue;
+                }
+                if ($node instanceof DOMElement && $node->localName === 't') {
+                    $runs[] = $node;
+                } else {
+                    $this->replaceWordRunFields($runs, $values, $found);
+                    $runs = [];
+                }
+            }
+            $this->replaceWordRunFields($runs, $values, $found);
+        }
+        foreach ($xpath->query('//w:highlight') as $highlight) {
+            $highlight->parentNode->removeChild($highlight);
+        }
+
+        return $document->saveXML();
+    }
+
+    /** @param list<DOMElement> $runs */
+    private function replaceWordRunFields(array $runs, array $values, array &$found): void
+    {
+        $text = '';
+        $offsets = [];
+        foreach ($runs as $run) {
+            $offsets[] = strlen($text);
+            $text .= $run->textContent;
+        }
+        if (str_contains($text, '[[') || str_contains($text, ']]')) {
+            throw new \App\Exceptions\InvalidManagementTemplate('В шаблоне остались незаполненные поля. Замените весь текст в синих подсказках.');
+        }
+        preg_match_all('/\{\{[A-Z_]+\}\}/', $text, $matches, PREG_OFFSET_CAPTURE);
+        // Work from the end so replacements leave every earlier position intact.
+        foreach (array_reverse($matches[0]) as [$token, $start]) {
+            if (! array_key_exists($token, $values)) {
+                continue;
+            }
+            $found[$token] = true;
+            $end = $start + strlen($token);
+            foreach ($runs as $index => $run) {
+                $offset = $offsets[$index];
+                $limit = $offsets[$index + 1] ?? strlen($text);
+                if ($limit <= $offset || $offset >= $end || $limit <= $start) {
+                    continue;
+                }
+                $prefix = substr($run->textContent, 0, max(0, $start - $offset));
+                $suffix = substr($run->textContent, min($limit - $offset, $end - $offset));
+                $run->textContent = $prefix.($offset <= $start ? (string) $values[$token] : '').$suffix;
+                $run->setAttributeNS('http://www.w3.org/XML/1998/namespace', 'xml:space', 'preserve');
+            }
         }
     }
 
@@ -372,6 +490,8 @@ class ManagementDocumentService
             throw new RuntimeException('Не удалось зафиксировать подпись пользователя.');
         }
 
+        \App\Support\TransactionalPrivateFile::deleteOnRollback($snapshotPath);
+
         return [
             'path' => $snapshotPath,
             'sha256' => hash('sha256', $contents),
@@ -385,13 +505,9 @@ class ManagementDocumentService
         return sprintf('%s-%s-%06d', $prefix, now()->format('Y'), $request->id);
     }
 
-    private function generateQrCode(ApprovalRequest $request): string
+    private function generateQrCode(ApprovalRequest $request, string $code): string
     {
-        $verificationUrl = url("/verify/{$request->id}/".sha1($request->id.$request->created_at.config('app.key')));
-        $renderer = new ImageRenderer(new RendererStyle(180), new SvgImageBackEnd);
-        $svg = (new Writer($renderer))->writeString($verificationUrl);
-
-        return 'data:image/svg+xml;base64,'.base64_encode($svg);
+        return app(DocumentPublication::class)->qrDataUri($request, $code, 180);
     }
 
     private function collectSnapshotSignatures(ApprovalRequest $request): array

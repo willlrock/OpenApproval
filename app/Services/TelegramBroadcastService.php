@@ -34,6 +34,8 @@ class TelegramBroadcastService
         $this->authorize($actor);
 
         return DB::transaction(function () use ($actor, $broadcastId) {
+            app(ApprovalWorkflowLock::class)->acquire();
+            $this->authorize(User::findOrFail($actor->id));
             // Persist the confirmation claim and database job together. Replayed
             // webhooks and old preview buttons cannot enqueue a second send.
             $claimed = TelegramBroadcast::whereKey($broadcastId)
@@ -49,9 +51,19 @@ class TelegramBroadcastService
         });
     }
 
+    public function cancelIfSenderIneligible(User $actor): void
+    {
+        if ($actor->isApproved() && $actor->isAdmin()) {
+            return;
+        }
+
+        TelegramBroadcast::where('created_by', $actor->id)->whereIn('status', ['queued', 'sending'])
+            ->update(['status' => 'access_revoked']);
+    }
+
     private function authorize(User $actor): void
     {
-        if (! $actor->isApproved() || ! $actor->hasRole(['admin', 'superadmin']) || ! $actor->telegram_id) {
+        if (! $actor->isApproved() || ! $actor->isAdmin() || ! $actor->telegram_id) {
             throw new AuthorizationException;
         }
     }

@@ -1,0 +1,88 @@
+@layer components {
+    /* Opt-in sizing for the approval interface, including its portalled dialogs.
+   Generic UI component defaults and the excluded module retain their sizing. */
+    @media (max-width: 639px) {
+        body:has([data-approval-interface])
+            :is(
+                button:not([role='checkbox']):not([role='radio']):not(
+                        [role='switch']
+                    ),
+                a[data-slot='button'],
+                a[data-sidebar='menu-button'],
+                a[role='tab']
+            ) {
+            min-height: 44px;
+            min-width: 44px;
+        }
+
+        body:has([data-approval-interface])
+            :is(
+                input:not([type='checkbox']):not([type='radio']):not(
+                        [type='hidden']
+                    ),
+                select,
+                textarea,
+                [data-slot='select-trigger']
+            ) {
+            min-height: 44px;
+            font-size: 16px;
+        }
+
+        body:has([data-approval-interface]) input::file-selector-button {
+            min-height: 44px;
+        }
+
+        body:has([data-approval-interface]) label:has([role='checkbox']) {
+            min-height: 44px;
+        }
+
+        body:has([data-approval-interface]) [data-slot='dialog-close'] {
+            top: 4px;
+            right: 4px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        body:has([data-approval-interface]) nav[aria-label='Разделы заявки'] a {
+            display: inline-flex;
+            min-height: 44px;
+            align-items: center;
+        }
+    }
+}
+
+@media (max-width: 639px) {
+    body:has([data-approval-interface])
+        :is(
+            input:not([type='checkbox']):not([type='radio']):not(
+                    [type='hidden']
+                ),
+            select,
+            textarea,
+            [data-slot='select-trigger']
+        ) {
+        font-size: 16px;
+    }
+}
+
+@media (max-width: 639px) {
+    /* FilterBar owns a compact desktop rule outside Tailwind's layers. */
+    body:has([data-approval-interface]) .filter-control {
+        min-height: 44px;
+    }
+
+    body:has([data-approval-interface]) nav[aria-label='Журналы'] a {
+        display: inline-flex;
+        min-height: 44px;
+        align-items: center;
+    }
+}
+
+@media (max-width: 639px) {
+    body:has([data-approval-interface])
+        [data-slot='dialog-content']:has(> [data-slot='dialog-close'])
+        [data-slot='dialog-header'] {
+        padding-inline-end: 2rem;
+    }
+}

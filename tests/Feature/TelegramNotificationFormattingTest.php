@@ -165,3 +165,23 @@ test('deadline and tracker templates escape raw user values once and preserve pa
     expect($messages[1][0])->toContain('&lt;b&gt; :list', 'Done &amp; ready');
     expect(json_decode(json_encode($messages[0][12]), true)['inline_keyboard'][0][0]['url'])->toBe(route('requests.detail', $this->request->id));
 });
+
+test('payment rejections notify the author once with a specific reason', function (bool $wholeRequest) {
+    $bot = fakeBot();
+    $tranche = $this->request->tranches()->create(['amount' => 150, 'status' => 'pending']);
+    $actor = makeUserWithRole('admin', ['telegram_id' => null]);
+    if ($wholeRequest) {
+        app(TrancheWorkflow::class)->rejectUnpaid($actor, $this->request->id, 'Недостаточно <средств>');
+    } else {
+        app(TrancheWorkflow::class)->update($actor, $this->request->id, $tranche->id, ['status' => 'failed', 'failure_reason' => 'Недостаточно <средств>']);
+    }
+    $id = DB::table('request_effects')->value('id');
+    app(RequestEffects::class)->deliver($id);
+    app(RequestEffects::class)->deliver($id);
+    foreach ([$this->author] as $recipient) {
+        $messages = $bot->messagesTo($recipient->telegram_id);
+        expect($messages)->toHaveCount(1);
+        expect($messages[0]['text'])->toContain($wholeRequest ? 'Оплата заявки отклонена' : 'Оплата транша отклонена', 'Недостаточно &lt;средств&gt;', 'Заявка остаётся утверждённой');
+    }
+    expect($this->request->fresh()->status)->toBe('approved');
+})->with([false, true]);

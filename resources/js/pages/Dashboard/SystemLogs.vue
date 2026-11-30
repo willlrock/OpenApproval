@@ -1,9 +1,14 @@
 <script setup lang="ts">
-import { Head, Link, router } from '@inertiajs/vue3';
+import { router } from '@inertiajs/vue3';
 import { ref } from 'vue';
+import LogsNavigation from '@/components/LogsNavigation.vue';
+import AppPage from '@/components/patterns/AppPage.vue';
+import ContentState from '@/components/patterns/ContentState.vue';
+import PageHeader from '@/components/patterns/PageHeader.vue';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import AppLayout from '@/layouts/AppLayout.vue';
+import { logs as logsRoute, systemLogs as systemLogsRoute } from '@/routes';
 
 const props = defineProps<{
     entries: {
@@ -32,7 +37,7 @@ const levels = [
 ];
 function refresh() {
     router.get(
-        '/dashboard/system-logs',
+        systemLogsRoute().url,
         { search: search.value, date: date.value, level: level.value },
         {
             preserveState: true,
@@ -56,35 +61,23 @@ function reset() {
 </script>
 
 <template>
-    <Head title="Системные логи" />
     <AppLayout
         :breadcrumbs="[
-            { title: 'Логи', href: '/dashboard/logs' },
-            { title: 'Системные логи', href: '/dashboard/system-logs' },
+            { title: 'Логи', href: logsRoute().url },
+            { title: 'Системные логи', href: systemLogsRoute().url },
         ]"
     >
-        <div class="flex min-w-0 flex-1 flex-col gap-6 p-6">
-            <nav aria-label="Журналы" class="flex gap-4 text-sm">
-                <Link
-                    href="/dashboard/logs"
-                    class="text-muted-foreground hover:underline"
-                    >Согласования</Link
-                >
-                <Link
-                    href="/dashboard/system-logs"
-                    aria-current="page"
-                    class="font-semibold"
-                    >Системные логи</Link
-                >
-            </nav>
-            <div>
-                <h1 class="text-2xl font-semibold">Системные логи</h1>
-                <p class="mt-2 text-sm text-muted-foreground">
-                    До 200 записей из журналов приложения, новые сверху. Поиск и
-                    фильтры действуют в пределах последнего 1 МБ выбранных
-                    журналов. Время указано как в журнале сервера.
-                </p>
-            </div>
+        <AppPage>
+            <PageHeader title="Системные логи"
+                ><template #description
+                    ><p class="max-w-3xl">
+                        До 200 записей из журналов приложения, новые сверху.
+                        Поиск и фильтры действуют в пределах последнего 1 МБ
+                        выбранных журналов. Время указано как в журнале сервера.
+                    </p></template
+                ></PageHeader
+            >
+            <LogsNavigation />
             <form
                 class="flex flex-wrap items-end gap-4 rounded-xl border p-4"
                 @submit.prevent="refresh"
@@ -137,13 +130,11 @@ function reset() {
                     Показан ограниченный фрагмент журнала. Более старые записи
                     могут не попасть в результаты поиска.
                 </p>
-                <p
+                <ContentState
                     v-if="!entries.length"
-                    role="status"
-                    class="rounded-lg border p-6 text-muted-foreground"
-                >
-                    Записей по выбранным условиям нет.
-                </p>
+                    class="rounded-lg border"
+                    message="Записей по выбранным условиям нет."
+                />
                 <div v-else class="space-y-3">
                     <details
                         v-for="(entry, index) in entries"
@@ -177,6 +168,6 @@ function reset() {
                     </details>
                 </div>
             </template>
-        </div>
+        </AppPage>
     </AppLayout>
 </template>

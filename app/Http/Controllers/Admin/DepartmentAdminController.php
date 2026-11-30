@@ -5,7 +5,10 @@ namespace App\Http\Controllers\Admin;
 use App\Http\Controllers\Controller;
 use App\Models\Department;
 use App\Models\Project;
+use App\Services\UserAdministration;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 
 class DepartmentAdminController extends Controller
@@ -41,38 +44,61 @@ class DepartmentAdminController extends Controller
             'project_id' => 'required|exists:projects,id',
         ], $this->validationMessages());
 
-        Department::create([
-            'name' => $request->name,
-            'project_id' => $request->project_id,
-            'is_active' => $request->boolean('is_active', true),
-        ]);
+        DB::transaction(function () use ($request) {
+            app(UserAdministration::class)->lockAuthorizedAdministrator($request->user());
+            Project::lockForUpdate()->findOrFail($request->project_id);
+            Department::create([
+                'name' => $request->name,
+                'project_id' => $request->project_id,
+                'is_active' => $request->boolean('is_active', true),
+            ]);
+        });
 
         return back()->with('success', 'Департамент создан');
     }
 
     public function updateDepartment(Request $request, $id)
     {
-        $dept = Department::findOrFail($id);
+        Department::findOrFail($id);
 
         $request->validate([
             'name' => 'required|string|max:100',
             'project_id' => 'required|exists:projects,id',
         ], $this->validationMessages());
 
-        $dept->update([
-            'name' => $request->name,
-            'project_id' => $request->project_id,
-            'is_active' => $request->boolean('is_active', true),
-        ]);
+        DB::transaction(function () use ($request, $id) {
+            app(UserAdministration::class)->lockAuthorizedAdministrator($request->user());
+            Project::lockForUpdate()->findOrFail($request->project_id);
+            $dept = Department::lockForUpdate()->findOrFail($id);
+            if ($dept->project_id !== (int) $request->project_id && $dept->users()->exists()) {
+                throw ValidationException::withMessages(['project_id' => 'Нельзя перенести департамент с участниками в другой проект. Сначала измените назначения сотрудников.']);
+            }
+            $dept->update([
+                'name' => $request->name,
+                'project_id' => $request->project_id,
+                'is_active' => $request->boolean('is_active', true),
+            ]);
+        });
 
         return back()->with('success', 'Департамент обновлён');
     }
 
-    public function deleteDepartment($id)
+    public function deleteDepartment(Request $request, $id)
     {
-        Department::findOrFail($id)->delete();
+        $deleted = DB::transaction(function () use ($request, $id) {
+            app(UserAdministration::class)->lockAuthorizedAdministrator($request->user());
+            $department = Department::lockForUpdate()->findOrFail($id);
+            if ($department->users()->exists()) {
+                $department->update(['is_active' => false]);
 
-        return back()->with('success', 'Департамент удалён');
+                return false;
+            }
+            $department->delete();
+
+            return true;
+        });
+
+        return back()->with('success', $deleted ? 'Департамент удалён' : 'Департамент архивирован');
     }
 
     private function validationMessages(): array

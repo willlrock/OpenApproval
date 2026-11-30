@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Head, Link, router, usePage } from '@inertiajs/vue3';
+import { Link, router, usePage } from '@inertiajs/vue3';
 import {
     computed,
     ref,
@@ -14,15 +14,32 @@ import ContentState from '@/components/patterns/ContentState.vue';
 import FormSection from '@/components/patterns/FormSection.vue';
 import PageHeader from '@/components/patterns/PageHeader.vue';
 import SupplierInfo from '@/components/patterns/SupplierInfo.vue';
+import { useLeaveGuard } from '@/composables/useLeaveGuard';
+import { useRemoteOptions } from '@/composables/useRemoteOptions';
 import AppLayout from '@/layouts/AppLayout.vue';
 import {
+    lineTotalCents,
     matchingSuppliers,
     steppedQuantity,
     normalizeMoneyInput,
 } from '@/lib/draftInputs';
 import { validateDraft } from '@/lib/draftValidation';
+import { sendJson } from '@/lib/http';
+import { requestListBreadcrumbs } from '@/lib/requestLists';
+import { lineAmountCents } from '@/lib/requestMoney';
 import { formatMoney as money } from '@/lib/requestPresentation';
 import { approverLabel } from '@/lib/utils';
+import {
+    analyze as requestDraftAnalyzeRoute,
+    importItems as requestDraftImportItemsRoute,
+    index as requestDraftsRoute,
+    projectOptions as requestDraftProjectOptionsRoute,
+    removeFile as requestDraftRemoveFileRoute,
+    submit as requestDraftSubmitRoute,
+    suppliers as requestDraftSuppliersRoute,
+    update as requestDraftUpdateRoute,
+    upload as requestDraftUploadRoute,
+} from '@/routes/request-drafts';
 type Option = {
     id: number;
     name?: string;
@@ -43,6 +60,7 @@ type PendingUpload = {
     error: string;
 };
 const pendingUploads = ref<PendingUpload[]>([]);
+const tableSuggestion = ref<any[] | null>(null);
 let nextUploadId = 0;
 const props = defineProps<{
     draft: {
@@ -60,6 +78,27 @@ const props = defineProps<{
     supplyApproversByProject: Record<string, Option[]>;
 }>();
 const payload = ref(JSON.parse(JSON.stringify(props.draft.payload)));
+const submitting = ref(false);
+const knownSuppliers = ref<Option[]>(props.suppliers);
+const supplierLookup = useRemoteOptions<Option[]>(props.suppliers, (query) =>
+    requestDraftSuppliersRoute.url(props.draft.id, { query: { q: query } }),
+);
+const projectLookup = useRemoteOptions<{
+    approvers: Option[];
+    supplyChain: Option[];
+}>(
+    {
+        approvers:
+            props.approversByProject[String(payload.value.project_id)] ?? [],
+        supplyChain:
+            props.supplyApproversByProject[String(payload.value.project_id)] ??
+            [],
+    },
+    (query) =>
+        requestDraftProjectOptionsRoute.url(props.draft.id, {
+            query: { project_id: query },
+        }),
+);
 const attachmentInput = ref<HTMLInputElement | null>(null);
 function changeQuantity(item: { quantity: string | number }, delta: number) {
     const next = steppedQuantity(item.quantity, delta);
@@ -73,7 +112,10 @@ const supplierActiveIndex = ref(-1);
 const supplierMatches = computed(() =>
     payload.value.supplier_id
         ? []
-        : matchingSuppliers(props.suppliers, payload.value.supplier_name ?? ''),
+        : matchingSuppliers(
+              supplierLookup.options.value,
+              payload.value.supplier_name ?? '',
+          ),
 );
 const supplierSuggestionsOpen = computed(
     () =>
@@ -86,6 +128,32 @@ watch(
     () => payload.value.supplier_name,
     () => {
         supplierActiveIndex.value = -1;
+        if (
+            !payload.value.supplier_id &&
+            !newSupplier.value &&
+            supplierFocused.value
+        ) {
+            supplierLookup.options.value = [];
+            supplierLookup.search(payload.value.supplier_name ?? '');
+        }
+    },
+);
+watch(supplierFocused, (focused) => {
+    if (
+        focused &&
+        !supplierLookup.loading.value &&
+        !payload.value.supplier_id &&
+        !newSupplier.value &&
+        payload.value.supplier_name?.trim()
+    )
+        supplierLookup.search(payload.value.supplier_name);
+});
+watch(
+    () => payload.value.project_id,
+    (id) => {
+        projectLookup.cancel();
+        projectLookup.options.value = { approvers: [], supplyChain: [] };
+        if (id) void projectLookup.load(String(id));
     },
 );
 function supplierKeydown(event: KeyboardEvent) {
@@ -133,6 +201,7 @@ function changeSupplier() {
     );
 }
 function useNewSupplier() {
+    supplierLookup.cancel();
     newSupplier.value = true;
     supplierFocused.value = false;
     payload.value.supplier_id = '';
@@ -156,6 +225,11 @@ function onSupplierBlur(event: FocusEvent) {
         supplierFocused.value = false;
 }
 function chooseSupplier(supplier: Option) {
+    supplierLookup.cancel();
+    knownSuppliers.value = [
+        ...knownSuppliers.value.filter((item) => item.id !== supplier.id),
+        supplier,
+    ];
     newSupplier.value = false;
     payload.value.supplier_id = supplier.id;
     selectSupplier();
@@ -164,6 +238,11 @@ function chooseSupplier(supplier: Option) {
     void nextTick(() =>
         document.getElementById(fieldId('supplier_id'))?.focus(),
     );
+}
+function retrySupplierSearch() {
+    supplierFocused.value = true;
+    document.getElementById(fieldId('supplier_name'))?.focus();
+    void supplierLookup.retry();
 }
 const version = ref(props.draft.version),
     files = ref(props.draft.files),
@@ -176,7 +255,6 @@ const state = ref('saved'),
     busy = ref(0),
     suggestion = ref<any>(null),
     backup = ref<any>(null);
-const base = '/request-drafts/' + props.draft.id;
 const backupKey =
     'request-draft:' +
     ((usePage().props.auth as any)?.user?.id ?? '') +
@@ -187,22 +265,16 @@ let lastSaved = JSON.stringify(payload.value),
     timer: ReturnType<typeof setTimeout>,
     completed = false;
 const isSupply = computed(() => payload.value.type === 'supply');
-const approvers = computed(
-    () => props.approversByProject[String(payload.value.project_id)] ?? [],
-);
-const supplyChain = computed(
-    () =>
-        props.supplyApproversByProject[String(payload.value.project_id)] ?? [],
-);
+const approvers = computed(() => projectLookup.options.value.approvers);
+const supplyChain = computed(() => projectLookup.options.value.supplyChain);
 const total = computed(
     () =>
         payload.value.items.reduce(
             (sum: number, i: any) =>
                 sum +
-                Math.round(
-                    Number(i.quantity || 0) *
-                        Number(normalizeMoneyInput(i.price_per_unit)) *
-                        100,
+                lineAmountCents(
+                    i.quantity || 0,
+                    normalizeMoneyInput(i.price_per_unit),
                 ),
             0,
         ) / 100,
@@ -212,12 +284,16 @@ const actionPending = ref(false);
 const clientErrors = computed(() =>
     validateDraft(payload.value, {
         projects: props.projects,
-        suppliers: props.suppliers,
+        suppliers: knownSuppliers.value,
         approvers: approvers.value,
         supplyChain: supplyChain.value,
     }),
 );
 const submitBlockReason = computed(() => {
+    if (projectLookup.loading.value)
+        return 'Дождитесь загрузки согласующих проекта.';
+    if (projectLookup.error.value)
+        return 'Повторите загрузку согласующих проекта.';
     if (completed) return 'Заявка отправлена. Открываем результат…';
     if (conflict.value) return 'Обновите страницу и разрешите конфликт версий.';
     if (pendingUploads.value.length)
@@ -290,28 +366,19 @@ const statusText = computed(
         })[state.value] || state.value,
 );
 async function api(path: string, method: string, body?: any) {
-    const csrf = decodeURIComponent(
-        document.cookie
-            .split('; ')
-            .find((c) => c.startsWith('XSRF-TOKEN='))
-            ?.slice(11) ?? '',
-    );
-    const headers: Record<string, string> = {
-        Accept: 'application/json',
-        'X-XSRF-TOKEN': csrf,
-    };
-    const form = body instanceof FormData;
-    if (!form) headers['Content-Type'] = 'application/json';
-    const response = await fetch(path, {
-        method,
-        credentials: 'same-origin',
-        headers,
-        body: body ? (form ? body : JSON.stringify(body)) : undefined,
-    });
-    const data = await response.json().catch(() => ({
+    let response: Response;
+    let data: any;
+    try {
+        ({ response, data } = await sendJson(path, method, body));
+    } catch {
+        throw new Error(
+            'Нет связи с сервером. Проверьте подключение и повторите сохранение. Введённые данные остаются в форме.',
+        );
+    }
+    data ??= {
         message:
             'Сессия истекла или сервер недоступен. Введённые поля сохранены в этой вкладке.',
-    }));
+    };
     if (!response.ok || response.redirected) {
         if (response.status === 409) {
             conflict.value = true;
@@ -363,10 +430,14 @@ async function persist() {
     while (JSON.stringify(payload.value) !== lastSaved) {
         state.value = 'saving';
         const snapshot = JSON.stringify(payload.value);
-        const result = await api(base, 'PUT', {
-            version: version.value,
-            payload: JSON.parse(snapshot),
-        });
+        const result = await api(
+            requestDraftUpdateRoute(props.draft.id).url,
+            'PUT',
+            {
+                version: version.value,
+                payload: JSON.parse(snapshot),
+            },
+        );
         version.value = result.version;
         savedAt.value = result.updated_at;
         lastSaved = snapshot;
@@ -397,7 +468,7 @@ function selectProject() {
 function selectSupplier() {
     supplierFocused.value = false;
     supplierActiveIndex.value = -1;
-    const s = props.suppliers.find(
+    const s = knownSuppliers.value.find(
         (s) => s.id === Number(payload.value.supplier_id),
     );
     if (s) {
@@ -425,6 +496,7 @@ function addApprover(event: Event) {
     input.value = '';
 }
 function check() {
+    if (projectLookup.loading.value || projectLookup.error.value) return;
     if (
         actionPending.value ||
         busy.value > 0 ||
@@ -456,18 +528,24 @@ function submit() {
     if (!validate() || state.value !== 'saved') return;
     clearTimeout(timer);
     actionPending.value = true;
+    submitting.value = true;
     enqueue(async () => {
         await persist();
         if (!validate() || pendingUploads.value.length) return;
-        const result = await api(base + '/submit', 'POST', {
-            version: version.value,
-        });
+        const result = await api(
+            requestDraftSubmitRoute(props.draft.id).url,
+            'POST',
+            {
+                version: version.value,
+            },
+        );
         completed = true;
         try {
             sessionStorage.removeItem(backupKey);
         } catch {}
         router.visit(result.url);
     }).finally(() => {
+        submitting.value = false;
         actionPending.value = false;
     });
 }
@@ -515,7 +593,11 @@ function uploadFiles(ids: number[]) {
                     const form = new FormData();
                     form.append('file', row.file);
                     form.append('version', String(version.value));
-                    const result = await api(base + '/files', 'POST', form);
+                    const result = await api(
+                        requestDraftUploadRoute(props.draft.id).url,
+                        'POST',
+                        form,
+                    );
                     version.value = result.version;
                     files.value = result.files;
                     savedAt.value = result.updated_at;
@@ -562,9 +644,13 @@ function discardUpload(id: number) {
 function removeFile(id: number) {
     enqueue(async () => {
         await persist();
-        const result = await api(base + '/files/' + id, 'DELETE', {
-            version: version.value,
-        });
+        const result = await api(
+            requestDraftRemoveFileRoute({ id: props.draft.id, fileId: id }).url,
+            'DELETE',
+            {
+                version: version.value,
+            },
+        );
         version.value = result.version;
         files.value = result.files;
         await persist();
@@ -573,7 +659,10 @@ function removeFile(id: number) {
 function analyze(id: number) {
     enqueue(async () => {
         await persist();
-        const result = await api(base + '/files/' + id + '/analyze', 'POST');
+        const result = await api(
+            requestDraftAnalyzeRoute({ id: props.draft.id, fileId: id }).url,
+            'POST',
+        );
         suggestion.value = result.suggestion;
         message.value = result.message;
     });
@@ -584,10 +673,13 @@ function applySuggestion() {
         payload.value.project_id = s.project_id;
         payload.value.approvers = [];
     }
-    payload.value.supplier_id = '';
-    payload.value.supplier_name =
-        s.supplier_name || payload.value.supplier_name;
-    payload.value.supplier_inn = s.supplier_inn || payload.value.supplier_inn;
+    if (s.supplier_name) {
+        supplierLookup.cancel();
+        newSupplier.value = true;
+        payload.value.supplier_id = '';
+        payload.value.supplier_name = s.supplier_name;
+        payload.value.supplier_inn = s.supplier_inn ?? '';
+    }
     if (s.currency) payload.value.currency = s.currency;
     if (s.amount)
         payload.value.items = [
@@ -603,6 +695,48 @@ function applySuggestion() {
     message.value =
         'Данные из PDF подставлены. Проверьте поля перед отправкой.';
 }
+function importTable(id: number) {
+    enqueue(async () => {
+        await persist();
+        const result = await api(
+            requestDraftImportItemsRoute({ id: props.draft.id, fileId: id })
+                .url,
+            'POST',
+            { version: version.value },
+        );
+        tableSuggestion.value = result.items;
+        review.value = false;
+        await nextTick();
+        document.getElementById('draft-table-preview')?.focus();
+    });
+}
+function applyTable(replace: boolean) {
+    if (!tableSuggestion.value) return;
+    const original = payload.value.items;
+    const placeholder =
+        original.length === 1 &&
+        !String(original[0].name ?? '').trim() &&
+        !String(original[0].description ?? '').trim() &&
+        !String(original[0].price_per_unit ?? '').trim() &&
+        String(original[0].quantity) === '1';
+    const current = placeholder ? [] : original;
+    const items = replace
+        ? tableSuggestion.value
+        : [...current, ...tableSuggestion.value];
+    if (items.length > 100) {
+        errors.value = {
+            items: [
+                'Всего допускается не больше 100 позиций. Замените список или удалите лишние строки.',
+            ],
+        };
+        void focusError('items');
+        return;
+    }
+    payload.value.items = items;
+    tableSuggestion.value = null;
+    review.value = false;
+    void nextTick(() => document.getElementById(fieldId('items'))?.focus());
+}
 function restoreBackup() {
     payload.value = backup.value.payload;
     backup.value = null;
@@ -614,43 +748,24 @@ function hasUnsavedChanges() {
         JSON.stringify(payload.value) !== lastSaved
     );
 }
-function leave(e: BeforeUnloadEvent) {
-    if (!completed && hasUnsavedChanges()) {
-        e.preventDefault();
-        e.returnValue = '';
-    }
-}
-let removeNavigationGuard: (() => void) | undefined;
+const leaveQuestion = () =>
+    completed || !(submitting.value || hasUnsavedChanges())
+        ? null
+        : submitting.value
+          ? 'Заявка ещё отправляется. Уйти со страницы?'
+          : 'Есть несохранённые поля или незагруженные вложения. Уйти со страницы?';
+useLeaveGuard(leaveQuestion);
 onMounted(() => {
     try {
         const stored = JSON.parse(sessionStorage.getItem(backupKey) || 'null');
         if (stored && JSON.stringify(stored.payload) !== lastSaved)
             backup.value = stored;
     } catch {}
-    window.addEventListener('beforeunload', leave);
-    removeNavigationGuard = router.on('before', (event) => {
-        if (
-            !completed &&
-            hasUnsavedChanges() &&
-            !window.confirm(
-                'Есть несохранённые поля или незагруженные вложения. Уйти со страницы?',
-            )
-        )
-            event.preventDefault();
-    });
 });
-onBeforeUnmount(() => {
-    clearTimeout(timer);
-    window.removeEventListener('beforeunload', leave);
-    removeNavigationGuard?.();
-});
+onBeforeUnmount(() => clearTimeout(timer));
 </script>
 <template>
-    <Head title="Черновик заявки" /><AppLayout
-        :breadcrumbs="[
-            { title: 'Заявки и черновики', href: '/request-drafts' },
-        ]"
-    >
+    <AppLayout :breadcrumbs="requestListBreadcrumbs(requestDraftsRoute().url)">
         <AppPage width="form" class="pb-60 sm:pb-40">
             <PageHeader
                 :title="
@@ -908,7 +1023,7 @@ onBeforeUnmount(() => {
                     </div>
                     <p
                         v-if="!projects.length"
-                        class="mt-3 text-sm text-amber-600"
+                        class="mt-3 text-sm text-amber-700 dark:text-amber-400"
                     >
                         Нет доступных проектов. Обратитесь к администратору;
                         черновик можно заполнить и сохранить.
@@ -985,6 +1100,29 @@ onBeforeUnmount(() => {
                                 v-if="supplierSuggestionsOpen"
                                 class="absolute z-20 mt-1 w-full overflow-hidden rounded-lg border bg-popover text-popover-foreground"
                             >
+                                <ContentState
+                                    v-if="supplierLookup.loading.value"
+                                    kind="loading"
+                                    layout="inline"
+                                    message="Ищем поставщика…"
+                                    class="p-3"
+                                />
+                                <ContentState
+                                    v-if="supplierLookup.error.value"
+                                    kind="error"
+                                    layout="notice"
+                                    :message="supplierLookup.error.value"
+                                >
+                                    <template #actions
+                                        ><button
+                                            type="button"
+                                            class="min-h-11 underline"
+                                            @click="retrySupplierSearch"
+                                        >
+                                            Повторить поиск
+                                        </button></template
+                                    >
+                                </ContentState>
                                 <ul
                                     id="supplier-suggestions"
                                     role="listbox"
@@ -1020,7 +1158,11 @@ onBeforeUnmount(() => {
                                     </li>
                                 </ul>
                                 <p
-                                    v-if="!supplierMatches.length"
+                                    v-if="
+                                        !supplierLookup.loading.value &&
+                                        !supplierLookup.error.value &&
+                                        !supplierMatches.length
+                                    "
                                     class="px-3 py-2 text-sm text-muted-foreground"
                                     role="status"
                                 >
@@ -1063,7 +1205,7 @@ onBeforeUnmount(() => {
                                 v-model="payload.supplier_inn"
                                 name="supplier_inn"
                                 class="field mt-2"
-                                maxlength="30"
+                                maxlength="20"
                             /><span
                                 v-if="error('supplier_inn')"
                                 :id="fieldId('supplier_inn') + '-error'"
@@ -1101,7 +1243,8 @@ onBeforeUnmount(() => {
                             <span class="font-medium">Позиция {{ i + 1 }}</span
                             ><button
                                 v-if="payload.items.length > 1"
-                                class="text-sm underline"
+                                type="button"
+                                class="inline-flex min-h-11 items-center text-sm underline"
                                 @click="payload.items.splice(i, 1)"
                             >
                                 Удалить позицию
@@ -1174,7 +1317,7 @@ onBeforeUnmount(() => {
                                         "
                                     />
                                     <div
-                                        class="absolute inset-y-0 right-0 flex w-9 flex-col border-l"
+                                        class="quantity-stepper absolute inset-y-0 right-0 hidden w-9 flex-col border-l sm:flex"
                                     >
                                         <button
                                             type="button"
@@ -1231,14 +1374,9 @@ onBeforeUnmount(() => {
                             <p v-if="!isSupply" class="self-center">
                                 {{
                                     money(
-                                        Math.round(
-                                            Number(item.quantity) *
-                                                Number(
-                                                    normalizeMoneyInput(
-                                                        item.price_per_unit,
-                                                    ),
-                                                ) *
-                                                100,
+                                        lineTotalCents(
+                                            item.quantity,
+                                            item.price_per_unit,
                                         ) / 100,
                                     )
                                 }}
@@ -1248,7 +1386,8 @@ onBeforeUnmount(() => {
                     </div>
                     <button
                         v-if="payload.items.length < 100"
-                        class="rounded-lg border px-4 py-2"
+                        type="button"
+                        class="min-h-11 rounded-lg border px-4 py-2"
                         @click="addItem"
                     >
                         Добавить позицию
@@ -1345,7 +1484,8 @@ onBeforeUnmount(() => {
                                 >{{ error('tranches.' + i + '.comment') }}</span
                             ></label
                         ><button
-                            class="text-left text-sm underline"
+                            type="button"
+                            class="inline-flex min-h-11 items-center text-left text-sm underline"
                             @click="payload.tranches.splice(i, 1)"
                         >
                             Удалить платёж
@@ -1354,7 +1494,8 @@ onBeforeUnmount(() => {
                     <span class="error">{{ error('tranches') }}</span
                     ><button
                         v-if="payload.tranches.length < 50"
-                        class="rounded-lg border px-4 py-2"
+                        type="button"
+                        class="min-h-11 rounded-lg border px-4 py-2"
                         @click="
                             payload.tranches.push({
                                 amount: '',
@@ -1374,6 +1515,28 @@ onBeforeUnmount(() => {
                     >
                         Маршрут согласования
                     </h2>
+                    <ContentState
+                        v-if="projectLookup.loading.value"
+                        kind="loading"
+                        layout="inline"
+                        message="Загружаем согласующих проекта…"
+                    />
+                    <ContentState
+                        v-if="projectLookup.error.value"
+                        kind="error"
+                        layout="notice"
+                        :message="projectLookup.error.value"
+                    >
+                        <template #actions
+                            ><button
+                                type="button"
+                                class="min-h-11 underline"
+                                @click="projectLookup.retry"
+                            >
+                                Повторить загрузку
+                            </button></template
+                        >
+                    </ContentState>
                     <span
                         v-if="error('approvers')"
                         :id="fieldId('approvers') + '-error'"
@@ -1391,8 +1554,12 @@ onBeforeUnmount(() => {
                             </li>
                         </ol>
                         <p
-                            v-if="!supplyChain.length"
-                            class="mt-2 text-amber-600"
+                            v-if="
+                                !projectLookup.loading.value &&
+                                !projectLookup.error.value &&
+                                !supplyChain.length
+                            "
+                            class="mt-2 text-amber-700 dark:text-amber-400"
                         >
                             Для выбранного проекта маршрут пока недоступен.
                         </p></template
@@ -1454,15 +1621,15 @@ onBeforeUnmount(() => {
                 <FormSection id="draft-files">
                     <h2 class="text-lg font-semibold">Вложения и импорт PDF</h2>
                     <p class="my-3 text-sm text-muted-foreground">
-                        До 20 файлов по 15 МБ: PDF, изображения, Word и Excel.
-                        Для PDF можно предложить заполнение полей.
+                        До 20 файлов по 15 МБ: PDF, изображения, Word, Excel и
+                        CSV. Для PDF можно предложить заполнение полей.
                     </p>
                     <input
                         ref="attachmentInput"
                         type="file"
                         class="hidden"
                         multiple
-                        accept=".pdf,.jpg,.jpeg,.png,.doc,.docx,.xls,.xlsx"
+                        accept=".pdf,.jpg,.jpeg,.png,.doc,.docx,.xls,.xlsx,.csv,.ods"
                         :disabled="busy > 0 || conflict || actionPending"
                         aria-label="Загрузить вложения"
                         @change="upload"
@@ -1550,6 +1717,19 @@ onBeforeUnmount(() => {
                             >
                                 Распознать PDF</button
                             ><button
+                                v-if="
+                                    f.url &&
+                                    /\.(xlsx|xls|csv|ods)$/i.test(f.name)
+                                "
+                                type="button"
+                                class="min-h-11 rounded-lg border px-3 py-2 text-sm"
+                                :disabled="
+                                    busy > 0 || conflict || actionPending
+                                "
+                                @click="importTable(f.id)"
+                            >
+                                Импортировать позиции</button
+                            ><button
                                 class="text-sm underline"
                                 :disabled="busy > 0"
                                 @click="removeFile(f.id)"
@@ -1558,6 +1738,59 @@ onBeforeUnmount(() => {
                             </button>
                         </li>
                     </ul>
+                    <div
+                        v-if="tableSuggestion"
+                        id="draft-table-preview"
+                        tabindex="-1"
+                        role="region"
+                        aria-label="Предпросмотр позиций из таблицы"
+                        class="mt-4 space-y-3 rounded-lg border p-4"
+                    >
+                        <p class="font-medium">
+                            Проверено позиций: {{ tableSuggestion.length }}.
+                            Примените их к черновику.
+                        </p>
+                        <p class="text-sm text-muted-foreground">
+                            Заголовки таблицы: name / наименование, description
+                            / описание, quantity / количество, price / цена (для
+                            расхода). До 100 позиций. Текущие поля сохранятся до
+                            выбора действия.
+                        </p>
+                        <ul class="max-h-60 space-y-2 overflow-y-auto text-sm">
+                            <li
+                                v-for="(item, index) in tableSuggestion"
+                                :key="index"
+                                class="break-words"
+                            >
+                                {{ item.name }} · {{ item.quantity
+                                }}<span v-if="!isSupply">
+                                    × {{ money(item.price_per_unit) }}
+                                    {{ payload.currency }}</span
+                                >
+                            </li>
+                        </ul>
+                        <div class="flex flex-wrap gap-3">
+                            <button
+                                type="button"
+                                class="min-h-11 rounded-lg border px-3 py-2 text-sm"
+                                @click="applyTable(false)"
+                            >
+                                Добавить к позициям</button
+                            ><button
+                                type="button"
+                                class="min-h-11 rounded-lg border px-3 py-2 text-sm"
+                                @click="applyTable(true)"
+                            >
+                                Заменить список позиций</button
+                            ><button
+                                type="button"
+                                class="min-h-11 px-3 py-2 text-sm underline"
+                                @click="tableSuggestion = null"
+                            >
+                                Не применять
+                            </button>
+                        </div>
+                    </div>
                 </FormSection>
             </template>
             <FormSection v-else class="space-y-5">
@@ -1653,7 +1886,7 @@ onBeforeUnmount(() => {
                         {{ statusText }}
                     </p>
                 </div>
-                <Link href="/request-drafts" class="text-sm underline"
+                <Link :href="requestDraftsRoute().url" class="text-sm underline"
                     >К черновикам</Link
                 >
                 <p
@@ -1662,7 +1895,7 @@ onBeforeUnmount(() => {
                     "
                     id="submit-block-reason"
                     role="status"
-                    class="w-full text-sm text-amber-600"
+                    class="w-full text-sm text-amber-700 dark:text-amber-400"
                 >
                     {{ submitBlockReason }}
                 </p>
@@ -1681,6 +1914,8 @@ onBeforeUnmount(() => {
                             busy > 0 ||
                             conflict ||
                             actionPending ||
+                            projectLookup.loading.value ||
+                            !!projectLookup.error.value ||
                             pendingUploads.length > 0
                         "
                         :aria-describedby="
@@ -1754,9 +1989,14 @@ section[id] {
     outline-offset: 2px;
 }
 .quantity-input {
-    padding-right: 2.75rem;
+    padding-right: 0.75rem;
     appearance: textfield;
     -moz-appearance: textfield;
+}
+@media (min-width: 640px) {
+    .quantity-input {
+        padding-right: 2.75rem;
+    }
 }
 .quantity-input::-webkit-inner-spin-button,
 .quantity-input::-webkit-outer-spin-button {

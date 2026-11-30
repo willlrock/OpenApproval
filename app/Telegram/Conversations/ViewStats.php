@@ -2,118 +2,96 @@
 
 namespace App\Telegram\Conversations;
 
-use App\Concerns\ConversationHelpers;
+use App\Concerns\ResilientCallbackAcknowledgements;
+use App\Concerns\ResilientTelegramReplies;
 use App\Helpers\BotLang;
-use App\Models\ApprovalRequest;
-use App\Models\Project;
+use App\Jobs\SendTelegramStatistics;
 use App\Models\User;
+use App\Services\TelegramStatistics;
+use Illuminate\Support\Str;
 use SergiX44\Nutgram\Conversations\Conversation;
 use SergiX44\Nutgram\Nutgram;
-use SergiX44\Nutgram\Telegram\Types\Keyboard\InlineKeyboardButton;
-use SergiX44\Nutgram\Telegram\Types\Keyboard\InlineKeyboardMarkup;
 
 class ViewStats extends Conversation
 {
-    use ConversationHelpers;
+    use ResilientCallbackAcknowledgements;
+    use ResilientTelegramReplies;
+
+    protected ?string $promptId = null;
 
     public function start(Nutgram $bot)
     {
         $user = User::where('telegram_id', $bot->userId())->first();
-        if (! $user) {
-            $bot->sendMessage(__('bot.user_not_found_start', [], 'ru'));
+        if (! $user?->isApproved()) {
+            $this->sendConversationMessage($bot, __('bot.user_not_found_start', [], 'ru'));
             $this->end();
 
             return;
         }
 
-        $lang = $user->lang ?? 'ru';
-
-        $keyboard = InlineKeyboardMarkup::make()
-            ->addRow(
-                InlineKeyboardButton::make(__('bot.stats_general_btn', [], $lang), callback_data: 'stats:general')
-            );
-
-        $projects = Project::whereIn('id', app(\App\Services\ApprovalRequestAccess::class)->scope(ApprovalRequest::query(), $user)->select('project_id'))->get();
-        foreach ($projects as $project) {
-            $keyboard->addRow(
-                InlineKeyboardButton::make("📁 {$project->name}", callback_data: "stats:project:{$project->id}")
-            );
-        }
-
-        $keyboard->addRow(
-            InlineKeyboardButton::make(__('bot.stats_month_btn', [], $lang), callback_data: 'stats:month'),
-            InlineKeyboardButton::make(__('bot.stats_year_btn', [], $lang), callback_data: 'stats:year')
-        );
-
-        $bot->sendMessage(__('bot.stats_title', [], $lang), parse_mode: 'HTML', reply_markup: $keyboard);
+        $this->promptId = (string) Str::uuid();
         $this->next('handleChoice');
+        $this->sendOrDefer($bot, $user, null, $this->promptId);
     }
 
     public function handleChoice(Nutgram $bot)
     {
         if (! $bot->isCallbackQuery()) {
             $lang = BotLang::getLang($bot);
-            $bot->sendMessage(__('bot.select_from_btns', [], $lang));
+            $this->sendConversationMessage($bot, __('bot.select_from_btns', [], $lang));
 
             return;
         }
 
-        $data = $bot->callbackQuery()->data;
-        $bot->answerCallbackQuery();
+        $callback = $bot->callbackQuery();
+        $data = $callback->data ?? '';
+        $this->acknowledgeCallbackWithin($bot, $callback->id, 1.5);
 
         $user = User::where('telegram_id', $bot->userId())->first();
-        $isAdmin = in_array($user->role, ['admin', 'superadmin']);
+        if (! $user?->isApproved()) {
+            $this->sendConversationMessage($bot, __('bot.fin_no_access', [], $user->lang ?? 'ru'));
+            $this->end();
 
-        if ($data === 'stats:general') {
-            $this->showGeneralStats($bot, $user, $isAdmin);
-        } elseif (str_starts_with($data, 'stats:project:')) {
-            $projectId = (int) explode(':', $data)[2];
-            $this->showProjectStats($bot, $user, $isAdmin, $projectId);
-        } elseif ($data === 'stats:month') {
-            $this->showPeriodStats($bot, $user, $isAdmin, 'month');
-        } elseif ($data === 'stats:year') {
-            $this->showPeriodStats($bot, $user, $isAdmin, 'year');
+            return;
         }
 
-        $this->sendMenu($bot);
+        $filters = match (true) {
+            $data === 'stats:general' => [],
+            str_starts_with($data, 'stats:project:') => ['project_id' => (int) explode(':', $data)[2]],
+            $data === 'stats:month', $data === 'stats:year' => [
+                'date_from' => ($data === 'stats:month' ? now()->startOfMonth() : now()->startOfYear())->toDateString(),
+                'date_to' => today()->toDateString(),
+            ],
+            default => null,
+        };
+
         $this->end();
-    }
+        if ($filters === null) {
+            $this->sendMenu($bot);
 
-    protected function showGeneralStats(Nutgram $bot, User $user, bool $isAdmin)
-    {
-        $this->showMetrics($bot, $user);
-    }
-
-    protected function showProjectStats(Nutgram $bot, User $user, bool $isAdmin, int $projectId)
-    {
-        $this->showMetrics($bot, $user, ['project_id' => $projectId]);
-    }
-
-    protected function showPeriodStats(Nutgram $bot, User $user, bool $isAdmin, string $period)
-    {
-        $this->showMetrics($bot, $user, ['date_from' => ($period === 'month' ? now()->startOfMonth() : now()->startOfYear())->toDateString(), 'date_to' => today()->toDateString()]);
-    }
-
-    private function showMetrics(Nutgram $bot, User $user, array $filters = []): void
-    {
-        $data = app(\App\Services\DashboardMetrics::class)->forUser($user->fresh(), $filters);
-        $english = $user->lang === 'en';
-        $text = ($english ? 'Visible requests: ' : 'Доступных заявок: ').array_sum($data['counts']);
-        foreach ($data['counts'] as $status => $count) {
-            $text .= "\n".$status.': '.$count;
+            return;
         }
-        $labels = $english ? ['approved' => 'Approved', 'paid' => 'Paid', 'remaining' => 'Remaining', 'overdue' => 'Overdue']
-            : ['approved' => 'Согласовано', 'paid' => 'Оплачено', 'remaining' => 'Остаток', 'overdue' => 'Просрочено'];
-        foreach ($data['financialSummary'] as $currency => $values) {
-            $text .= "\n\n".$currency;
-            foreach ($labels as $key => $label) {
-                $text .= "\n".$label.': '.number_format($values[$key], 2, '.', ' ');
-            }
+
+        $this->sendOrDefer($bot, $user, $filters);
+    }
+
+    public function isWaitingForStatisticsPrompt(string $promptId): bool
+    {
+        return $this->promptId === $promptId;
+    }
+
+    private function sendOrDefer(Nutgram $bot, User $user, ?array $filters, ?string $promptId = null): void
+    {
+        $chatId = (int) $bot->chatId();
+        if ($chatId <= 0 || $chatId !== (int) $user->telegram_id) {
+            return;
         }
-        $text .= "\n\n".($english ? 'Payments recorded in period:' : 'Платежи, отмеченные за период:');
-        foreach ($data['paymentActivity'] as $currency => $amount) {
-            $text .= "\n".$currency.': '.number_format($amount, 2, '.', ' ');
+
+        if (! app(TelegramStatistics::class)->trySend($bot, $user, $chatId, $filters)) {
+            $connection = config('queue.default');
+            SendTelegramStatistics::dispatch($user->id, $chatId, $filters, $promptId)
+                ->onConnection($connection === 'sync' ? 'database' : $connection)
+                ->delay(5);
         }
-        $bot->sendMessage($text);
     }
 }

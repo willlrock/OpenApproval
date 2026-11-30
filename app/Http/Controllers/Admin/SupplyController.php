@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Admin;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\SearchRequestsRequest;
 use App\Models\ApprovalRequest;
+use App\Support\RequestStatus;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
 
@@ -15,21 +16,16 @@ class SupplyController extends Controller
      */
     public function dashboard()
     {
-        $pendingSupply = $this->query()->where('status', 'pending_supply')->count();
+        $pendingSupply = $this->query()->where('status', RequestStatus::PENDING_SUPPLY)->count();
         $forwardedCount = $this->query()->whereNotNull('supply_applicant_id')
-            ->where('status', 'pending_approval')->count();
+            ->where('status', RequestStatus::PENDING_APPROVAL)->count();
         $approvedCount = $this->query()->whereNotNull('supply_applicant_id')
-            ->where('status', 'approved')->count();
+            ->where('status', RequestStatus::APPROVED)->count();
         $rejectedCount = $this->query()->whereNotNull('supply_applicant_id')
-            ->where('status', 'rejected')->count();
-        $cancelledCount = $this->query()->where('status', 'cancelled')->count();
+            ->where('status', RequestStatus::REJECTED)->count();
+        $cancelledCount = $this->query()->where('status', RequestStatus::CANCELLED)->count();
 
-        $recentRequests = $this->query()->with(['project', 'applicant'])
-            ->where(function ($q) {
-                $q->where('status', 'pending_supply')
-                    ->orWhere('status', 'cancelled')
-                    ->orWhereNotNull('supply_applicant_id');
-            })
+        $recentRequests = app(\App\Services\SupplyWorkflow::class)->queue(auth()->user())->with(['project', 'applicant'])
             ->orderByDesc('created_at')
             ->limit(10)
             ->get()
@@ -52,27 +48,10 @@ class SupplyController extends Controller
      */
     public function requests(SearchRequestsRequest $request)
     {
-        $query = $this->query()->with(['project', 'applicant', 'items']);
-
-        // Только заявки снабжения: pending_supply, cancelled ИЛИ сконвертированные (supply_applicant_id)
-        $query->where(function ($q) {
-            $q->where('status', 'pending_supply')
-                ->orWhere('status', 'cancelled')
-                ->orWhereNotNull('supply_applicant_id');
-        });
+        $query = app(\App\Services\SupplyWorkflow::class)->queue($request->user())->with(['project', 'applicant', 'items']);
 
         if ($request->filled('status')) {
-            if ($request->status === 'pending_supply') {
-                $query->where('status', 'pending_supply');
-            } elseif ($request->status === 'forwarded') {
-                $query->whereNotNull('supply_applicant_id')->where('status', 'pending_approval');
-            } elseif ($request->status === 'approved') {
-                $query->whereNotNull('supply_applicant_id')->where('status', 'approved');
-            } elseif ($request->status === 'rejected') {
-                $query->whereNotNull('supply_applicant_id')->where('status', 'rejected');
-            } elseif ($request->status === 'cancelled') {
-                $query->where('status', 'cancelled');
-            }
+            $query->where('status', $request->status === 'forwarded' ? RequestStatus::PENDING_APPROVAL : $request->status);
         }
 
         if ($request->filled('project_id')) {
@@ -135,9 +114,18 @@ class SupplyController extends Controller
      */
     public function approvers(Request $http)
     {
-        $http->validate(['request_id' => 'required|integer']);
-        $request = app(\App\Services\ApprovalRequestAccess::class)->scope(ApprovalRequest::query(), $http->user())->findOrFail($http->integer('request_id'));
-        $approvers = app(\App\Services\ApprovalParticipantPolicy::class)->eligible($request->project_id, [$request->applicant_id, $request->supply_applicant_id, $http->user()->id], $request->isManagementDocument())
+        $http->validate(['request_id' => 'required|integer', 'purpose' => 'sometimes|in:add']);
+        $actor = $http->user();
+        $request = app(\App\Services\ApprovalRequestAccess::class)->scope(ApprovalRequest::query(), $actor)->findOrFail($http->integer('request_id'));
+        if ($actor->role === 'treasurer') {
+            abort_unless($actor->can('approve', $request), 403);
+        }
+
+        $participants = app(\App\Services\ApprovalParticipantPolicy::class);
+        // purpose=add: «Добавить согласующего» — the same list as in the bot, without people already in the route.
+        $approvers = ($http->input('purpose') === 'add'
+            ? $participants->additionalApprovers($request, $actor)
+            : $participants->eligible($request->project_id, [$request->applicant_id, $request->supply_applicant_id, $actor->id], $request->isManagementDocument()))
             ->orderBy('full_name')
             ->get()
             ->map(fn ($u) => [
@@ -160,6 +148,13 @@ class SupplyController extends Controller
         return redirect()->route('supply.requests')->with('success', 'Заявка отменена');
     }
 
+    public function recordDelivery(Request $request, int $id)
+    {
+        app(\App\Services\SupplyWorkflow::class)->recordDelivery($id, $request->user(), $request->all());
+
+        return back()->with('success', 'Фактическая поставка зафиксирована.');
+    }
+
     /**
      * Скачать позиции заявки в Excel
      */
@@ -171,14 +166,7 @@ class SupplyController extends Controller
             abort(403, 'Эта заявка не относится к снабжению.');
         }
 
-        if ($approvalRequest->items->isEmpty()) {
-            return back()->withErrors(['error' => 'У заявки нет позиций для экспорта.']);
-        }
-
-        $export = new \App\Exports\RequestItemsExport($approvalRequest);
-        $filename = "request_{$id}_items.xlsx";
-
-        return \Maatwebsite\Excel\Facades\Excel::download($export, $filename);
+        return \App\Exports\RequestItemsExport::download($approvalRequest);
     }
 
     /**
@@ -186,16 +174,11 @@ class SupplyController extends Controller
      */
     public function searchSuppliers(Request $request)
     {
-        $query = $request->get('q', '');
+        $query = $request->validate(['q' => 'nullable|string|max:255'])['q'] ?? null;
 
-        $suppliers = \App\Models\Supplier::query()
-            ->where('is_active', true)
-            ->when($query, fn ($q) => $q->where('name', 'LIKE', '%'.$query.'%'))
-            ->orderBy('name')
-            ->limit(10)
-            ->get(['id', 'name', 'inn']);
-
-        return response()->json($suppliers);
+        // {options: […]} — the shape useRemoteOptions expects, same as the draft editor's lookup.
+        return response()->json(['options' => app(\App\Services\SupplierDirectory::class)->search($query, 10)])
+            ->header('Cache-Control', 'no-store, private');
     }
 
     /**
@@ -203,15 +186,9 @@ class SupplyController extends Controller
      */
     public function storeSupplier(Request $request)
     {
-        $validated = $request->validate([
-            'name' => 'required|string|max:255',
-            'inn' => 'nullable|string|max:50',
-        ]);
+        $validated = $request->validate(\App\Support\SupplierRules::text(), \App\Support\SupplierRules::messages());
 
-        $supplier = \App\Models\Supplier::firstOrCreate(
-            ['name' => $validated['name']],
-            ['inn' => $validated['inn'] ?? null]
-        );
+        $supplier = app(\App\Services\SupplierDirectory::class)->resolve($validated);
 
         return response()->json($supplier);
     }
@@ -223,17 +200,7 @@ class SupplyController extends Controller
 
     protected function formatRequest($r): array
     {
-        return [
-            'id' => $r->id,
-            'type' => $r->type,
-            'name' => $r->name,
-            'status' => $r->status,
-            'currency' => $r->currency,
-            'total_price' => $r->total_price,
-            'supplier_name' => $r->supplier_name,
-            'created_at' => $r->created_at->format('d.m.Y H:i'),
-            'project' => $r->project?->name,
-            'applicant' => $r->applicant?->full_name,
+        return \App\Support\RequestListRow::make($r) + [
             'applicant_phone' => $r->applicant?->phone,
             'items_count' => $r->items?->count() ?? 0,
         ];

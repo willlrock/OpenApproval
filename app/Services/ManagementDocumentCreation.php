@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\ApprovalRequest;
 use App\Models\RequestDraft;
 use App\Models\User;
+use App\Support\RequestStatus;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
@@ -30,7 +31,7 @@ class ManagementDocumentCreation
             'type' => 'required|in:management_document', 'title' => 'required|string|max:255',
             'project_id' => ['required', 'integer', Rule::in(app(ApprovalRequestCreation::class)->projects($actor)->pluck('id')->all())],
             'document_kind' => 'required|in:order,resolution', 'effective_date_mode' => 'required|in:approval_date,specific_date',
-            'effective_date' => 'nullable|required_if:effective_date_mode,specific_date|date_format:Y-m-d|after_or_equal:today',
+            'effective_date' => 'nullable|required_if:effective_date_mode,specific_date|date_format:Y-m-d',
             'approvers' => 'required|array|min:1|max:30', 'approvers.*' => 'required|integer|distinct', 'source_file_id' => 'required|integer',
         ])->validate();
         $allowed = $this->signers((int) $data['project_id'], $actor->id);
@@ -77,7 +78,7 @@ class ManagementDocumentCreation
                 'submission_key' => 'required|uuid', 'title' => 'required|string|max:255',
                 'project_id' => ['required', 'integer', Rule::in(app(ApprovalRequestCreation::class)->projects($actor)->pluck('id')->all())],
                 'document_kind' => 'required|in:order,resolution', 'effective_date_mode' => 'required|in:approval_date,specific_date',
-                'effective_date' => 'nullable|required_if:effective_date_mode,specific_date|date_format:Y-m-d|after_or_equal:today',
+                'effective_date' => 'nullable|required_if:effective_date_mode,specific_date|date_format:Y-m-d',
                 'approvers' => 'required|array|min:1|max:30', 'approvers.*' => 'required|integer|distinct',
             ])->validate();
             app(ApprovalParticipantPolicy::class)->assertChain((int) $data['project_id'], $data['approvers'], [$actor->id], true);
@@ -88,7 +89,7 @@ class ManagementDocumentCreation
             $r = ApprovalRequest::create([
                 'submission_key' => $submissionKey, 'type' => 'management_document', 'document_kind' => $data['document_kind'],
                 'effective_date_mode' => $data['effective_date_mode'], 'effective_date' => $data['effective_date_mode'] === 'specific_date' ? $data['effective_date'] : null,
-                'project_id' => $data['project_id'], 'applicant_id' => $actor->id, 'name' => $data['title'], 'status' => 'pending_approval', 'expected_approval_level' => 1,
+                'project_id' => $data['project_id'], 'applicant_id' => $actor->id, 'name' => $data['title'], 'status' => RequestStatus::PENDING_APPROVAL, 'expected_approval_level' => 1,
                 'source_docx_path' => $source, 'source_sha256' => hash_file('sha256', Storage::disk('local')->path($source)),
                 'preview_pdf_path' => $preview, 'document_version' => 1,
             ]);

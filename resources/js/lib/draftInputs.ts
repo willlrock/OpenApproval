@@ -1,9 +1,20 @@
+import { lineAmountCents } from './requestMoney';
+
 export type SupplierOption = { id: number; name?: string; inn?: string };
 
 export function normalizeMoneyInput(value: unknown): string {
     return String(value ?? '')
         .replace(/\s/g, '')
         .replace(',', '.');
+}
+
+// Draft fields accept localized separators; arithmetic stays in requestMoney.
+export function lineTotalCents(quantity: unknown, price: unknown): number {
+    const units = normalizeMoneyInput(quantity);
+    const cents = normalizeMoneyInput(price);
+    // Preserve the draft field grammar, including rejection of a minus sign.
+    if (units.startsWith('-') || cents.startsWith('-')) return NaN;
+    return lineAmountCents(units, cents);
 }
 
 export function matchingSuppliers<T extends SupplierOption>(
